@@ -28,6 +28,8 @@
 #include "api/units/timestamp.h"
 #include "net/dcsctp/common/internal_types.h"
 #include "net/dcsctp/packet/chunk/abort_chunk.h"
+#include "net/dcsctp/packet/chunk/cc_feedback_chunk.h"
+#include "net/dcsctp/packet/chunk/cc_packet_identifier_chunk.h"
 #include "net/dcsctp/packet/chunk/chunk.h"
 #include "net/dcsctp/packet/chunk/cookie_ack_chunk.h"
 #include "net/dcsctp/packet/chunk/cookie_echo_chunk.h"
@@ -42,6 +44,7 @@
 #include "net/dcsctp/packet/chunk/iforward_tsn_chunk.h"
 #include "net/dcsctp/packet/chunk/init_ack_chunk.h"
 #include "net/dcsctp/packet/chunk/init_chunk.h"
+#include "net/dcsctp/packet/chunk/padding_chunk.h"
 #include "net/dcsctp/packet/chunk/reconfig_chunk.h"
 #include "net/dcsctp/packet/chunk/sack_chunk.h"
 #include "net/dcsctp/packet/chunk/shutdown_ack_chunk.h"
@@ -118,6 +121,11 @@ Capabilities GetPeerCapabilities(uint16_t peer_nbr_outbound_streams,
       supported_extensions->supports(ReConfigChunk::kType)) {
     capabilities.reconfig = true;
   }
+  if (supported_extensions.has_value()) {
+    capabilities.congestion_control_feedback =
+        supported_extensions->supports(CcPacketIdentifierChunk::kType) &&
+        supported_extensions->supports(CcFeedbackChunk::kType);
+  }
 
   if (parameters.get<ZeroChecksumAcceptableChunkParameter>().has_value()) {
     capabilities.zero_checksum_method =
@@ -143,6 +151,10 @@ void AddCapabilityParameters(const DcSctpOptions& options,
   if (options.enable_message_interleaving) {
     chunk_types.push_back(IDataChunk::kType);
     chunk_types.push_back(IForwardTsnChunk::kType);
+  }
+  if (options.enable_congestion_control_feedback) {
+    chunk_types.push_back(CcPacketIdentifierChunk::kType);
+    chunk_types.push_back(CcFeedbackChunk::kType);
   }
   if (support_zero_checksum) {
     RTC_DCHECK(options.zero_checksum_alternate_error_detection_method !=
@@ -392,6 +404,8 @@ void DcSctpSocket::CreateTransmissionControlBlock(
     size_t a_rwnd,
     TieTag tie_tag) {
   metrics_.uses_message_interleaving = capabilities.message_interleaving;
+  metrics_.uses_congestion_control_feedback =
+      capabilities.congestion_control_feedback;
   metrics_.uses_zero_checksum = capabilities.zero_checksum_enabled();
   metrics_.negotiated_maximum_incoming_streams =
       capabilities.negotiated_maximum_incoming_streams;
@@ -402,6 +416,8 @@ void DcSctpSocket::CreateTransmissionControlBlock(
       send_queue_, my_verification_tag, my_initial_tsn, peer_verification_tag,
       peer_initial_tsn, a_rwnd, tie_tag, packet_sender_,
       [this]() { return state_ == State::kEstablished; });
+  tcb_->SetCongestionControlPacingRate(congestion_control_pacing_rate_bps_);
+  tcb_->SetCongestionControlSendAllowance(congestion_control_send_allowance_);
   RTC_DLOG(LS_VERBOSE) << log_prefix() << "Created TCB: " << tcb_->ToString();
 }
 
@@ -423,6 +439,8 @@ void DcSctpSocket::RestoreFromState(const DcSctpSocketHandoverState& state) {
       capabilities.message_interleaving =
           state.capabilities.message_interleaving;
       capabilities.reconfig = state.capabilities.reconfig;
+      capabilities.congestion_control_feedback =
+          state.capabilities.congestion_control_feedback;
       if (state.capabilities.zero_checksum) {
         capabilities.zero_checksum_method =
             options_.zero_checksum_alternate_error_detection_method;
@@ -662,8 +680,44 @@ void DcSctpSocket::SetMaxMessageSize(size_t max_message_size) {
   options_.max_message_size = max_message_size;
 }
 
+void DcSctpSocket::SetCongestionControlPacingRate(uint64_t bits_per_second) {
+  CallbackDeferrer::ScopedDeferrer deferrer(callbacks_);
+  congestion_control_pacing_rate_bps_ = bits_per_second;
+  if (tcb_ != nullptr) {
+    tcb_->SetCongestionControlPacingRate(bits_per_second);
+  }
+}
+
+void DcSctpSocket::SetCongestionControlSendAllowance(size_t bytes) {
+  CallbackDeferrer::ScopedDeferrer deferrer(callbacks_);
+  congestion_control_send_allowance_ = bytes;
+  if (tcb_ != nullptr) {
+    tcb_->SetCongestionControlSendAllowance(bytes);
+  }
+}
+
+void DcSctpSocket::SendCongestionControlProbe(CongestionControlProbe probe) {
+  CallbackDeferrer::ScopedDeferrer deferrer(callbacks_);
+  if (tcb_ != nullptr) {
+    tcb_->SendCongestionControlProbe(probe);
+  }
+}
+
+void DcSctpSocket::ResetCongestionControlOnRouteChange() {
+  CallbackDeferrer::ScopedDeferrer deferrer(callbacks_);
+  congestion_control_pacing_rate_bps_ = 0;
+  congestion_control_send_allowance_ = 0;
+  if (tcb_ != nullptr) {
+    tcb_->ResetCongestionControlOnRouteChange();
+  }
+}
+
 size_t DcSctpSocket::buffered_amount(StreamID stream_id) const {
   return send_queue_.buffered_amount(stream_id);
+}
+
+size_t DcSctpSocket::total_buffered_amount() const {
+  return send_queue_.total_buffered_amount();
 }
 
 size_t DcSctpSocket::buffered_amount_low_threshold(StreamID stream_id) const {
@@ -840,6 +894,14 @@ void DcSctpSocket::HandleTimeout(TimeoutID timeout_id) {
 }
 
 void DcSctpSocket::ReceivePacket(std::span<const uint8_t> data) {
+  ReceivePacket(data, PacketReceiveMetadata{
+                          .arrival_time = callbacks_.Now(),
+                          .ecn = EcnMarking::kNotEct,
+                      });
+}
+
+void DcSctpSocket::ReceivePacket(std::span<const uint8_t> data,
+                                 const PacketReceiveMetadata& metadata) {
   CallbackDeferrer::ScopedDeferrer deferrer(callbacks_);
 
   ++metrics_.rx_packets_count;
@@ -873,6 +935,24 @@ void DcSctpSocket::ReceivePacket(std::span<const uint8_t> data) {
     return;
   }
 
+  std::optional<uint32_t> cc_packet_sequence_number;
+  for (const auto& descriptor : packet->descriptors()) {
+    if (descriptor.type != CcPacketIdentifierChunk::kType) {
+      continue;
+    }
+    std::optional<CcPacketIdentifierChunk> parsed =
+        CcPacketIdentifierChunk::Parse(descriptor.data);
+    if (!ValidateParseSuccess(parsed)) {
+      return;
+    }
+    if (cc_packet_sequence_number.has_value()) {
+      callbacks_.OnError(ErrorKind::kProtocolViolation,
+                         "Received multiple CCID chunks in one packet");
+      return;
+    }
+    cc_packet_sequence_number = parsed->sequence_number();
+  }
+
   MaybeSendShutdownOnPacketReceived(*packet);
 
   for (const auto& descriptor : packet->descriptors()) {
@@ -882,6 +962,11 @@ void DcSctpSocket::ReceivePacket(std::span<const uint8_t> data) {
   }
 
   if (tcb_ != nullptr) {
+    if (cc_packet_sequence_number.has_value() &&
+        tcb_->capabilities().congestion_control_feedback) {
+      tcb_->ObserveCcPacket(CcPacketSequenceNumber(*cc_packet_sequence_number),
+                            metadata.arrival_time, metadata.ecn);
+    }
     tcb_->data_tracker().ObservePacketEnd();
     tcb_->MaybeSendSack();
   }
@@ -953,6 +1038,25 @@ bool DcSctpSocket::Dispatch(const CommonHeader& header,
     case IForwardTsnChunk::kType:
       HandleIForwardTsn(header, descriptor);
       break;
+    case CcPacketIdentifierChunk::kType:
+      break;
+    case PaddingChunk::kType:
+      if (!ValidateParseSuccess(PaddingChunk::Parse(descriptor.data))) {
+        return false;
+      }
+      break;
+    case CcFeedbackChunk::kType: {
+      std::optional<CcFeedbackChunk> feedback =
+          CcFeedbackChunk::Parse(descriptor.data);
+      if (!ValidateParseSuccess(feedback)) {
+        return false;
+      }
+      if (tcb_ != nullptr && tcb_->capabilities().congestion_control_feedback) {
+        callbacks_.OnCongestionControlFeedback(
+            std::move(*feedback).TakeFeedback());
+      }
+      break;
+    }
     default:
       return HandleUnrecognizedChunk(descriptor);
   }

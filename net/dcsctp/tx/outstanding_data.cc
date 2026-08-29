@@ -131,8 +131,7 @@ void OutstandingData::AckChunk(AckInfo& ack_info,
       --unacked_items_;
     }
     if (item.should_be_retransmitted()) {
-      RTC_DCHECK(to_be_fast_retransmitted_.find(tsn) ==
-                 to_be_fast_retransmitted_.end());
+      to_be_fast_retransmitted_.erase(tsn);
       to_be_retransmitted_.erase(tsn);
     }
     item.Ack();
@@ -419,6 +418,23 @@ std::vector<std::pair<TSN, Data>> OutstandingData::GetChunksToBeRetransmitted(
   // Chunks scheduled for fast retransmission must be sent first.
   RTC_DCHECK(to_be_fast_retransmitted_.empty());
   return ExtractChunksThatCanFit(to_be_retransmitted_, max_size);
+}
+
+std::optional<std::pair<TSN, Data>> OutstandingData::GetChunkForProbe(
+    size_t max_size,
+    std::span<const TSN> excluded_tsns) const {
+  UnwrappedTSN tsn = last_cumulative_tsn_ack_;
+  for (const Item& item : outstanding_data_) {
+    tsn.Increment();
+    TSN wrapped_tsn = tsn.Wrap();
+    if (item.is_outstanding() &&
+        std::find(excluded_tsns.begin(), excluded_tsns.end(), wrapped_tsn) ==
+            excluded_tsns.end() &&
+        GetSerializedChunkSize(item.data()) <= max_size) {
+      return std::pair<TSN, Data>(wrapped_tsn, item.data().Clone());
+    }
+  }
+  return std::nullopt;
 }
 
 void OutstandingData::ExpireOutstandingChunks(Timestamp now) {

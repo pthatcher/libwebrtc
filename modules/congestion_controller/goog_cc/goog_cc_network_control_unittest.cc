@@ -182,6 +182,8 @@ void UpdatesTargetRateBasedOnLinkCapacity(absl::string_view test_name = "",
   truth->PrintRow();
   s.RunFor(TimeDelta::Seconds(25));
   truth->PrintRow();
+  RTC_LOG(LS_INFO) << "RTP matched profile target at 500 kbps: "
+                   << client->target_rate();
   EXPECT_NEAR(client->target_rate().kbps(), 450, 100);
 
   send_net->UpdateConfig([](NetworkSimulationConfig* c) {
@@ -192,6 +194,8 @@ void UpdatesTargetRateBasedOnLinkCapacity(absl::string_view test_name = "",
   truth->PrintRow();
   s.RunFor(TimeDelta::Seconds(20));
   truth->PrintRow();
+  RTC_LOG(LS_INFO) << "RTP matched profile target at 800 kbps: "
+                   << client->target_rate();
   EXPECT_NEAR(client->target_rate().kbps(), 750, 150);
 
   send_net->UpdateConfig([](NetworkSimulationConfig* c) {
@@ -204,6 +208,8 @@ void UpdatesTargetRateBasedOnLinkCapacity(absl::string_view test_name = "",
   truth->PrintRow();
   s.RunFor(TimeDelta::Seconds(50));
   truth->PrintRow();
+  RTC_LOG(LS_INFO) << "RTP matched profile target at 100 kbps: "
+                   << client->target_rate();
   EXPECT_NEAR(client->target_rate().kbps(), 90, 25);
 }
 
@@ -671,6 +677,7 @@ TEST(GoogCcScenario, LossBasedControlDoesModestBackoffToHighLoss) {
   auto* client = CreateVideoSendingClient(&s, config, {send_net}, {ret_net});
 
   s.RunFor(TimeDelta::Seconds(120));
+  RTC_LOG(LS_INFO) << "RTP matched 10% loss target: " << client->target_rate();
   EXPECT_GT(client->target_rate().kbps(), 100);
 }
 

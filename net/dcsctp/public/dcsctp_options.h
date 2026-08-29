@@ -17,6 +17,11 @@
 #include "net/dcsctp/public/types.h"
 
 namespace dcsctp {
+
+enum class CongestionControlMode {
+  kRfc4960,
+  kGoogCc,
+};
 struct DcSctpOptions {
   // The largest safe SCTP packet. Starting from the minimum guaranteed MTU
   // value of 1280 for IPv6 (which may not support fragmentation), take off 85
@@ -212,6 +217,17 @@ struct DcSctpOptions {
 
   // RFC8260 Stream Schedulers and User Message Interleaving
   bool enable_message_interleaving = false;
+
+  // Experimental receiver-timestamp congestion-control feedback.
+  bool enable_congestion_control_feedback = false;
+
+  // Selects the sender congestion controller. kGoogCc is active only when
+  // receiver-timestamp congestion feedback is negotiated with the peer.
+  CongestionControlMode congestion_control_mode =
+      CongestionControlMode::kRfc4960;
+
+  // Maximum time to collect physical packet arrivals before sending feedback.
+  DurationMs congestion_control_feedback_interval = DurationMs(25);
 
   // If RTO should be added to heartbeat_interval
   bool heartbeat_interval_include_rtt = true;

@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -65,7 +66,8 @@ class RetransmissionQueue {
                       Timer& t3_rtx,
                       const DcSctpOptions& options,
                       bool supports_partial_reliability = true,
-                      bool use_message_interleaving = false);
+                      bool use_message_interleaving = false,
+                      bool use_googcc = false);
 
   // Handles a received SACK. Returns true if the `sack` was processed and
   // false if it was discarded due to received out-of-order and not relevant.
@@ -82,7 +84,19 @@ class RetransmissionQueue {
   // packet with `bytes_in_packet` bytes available. The current value
   // of `cwnd` is ignored.
   std::vector<std::pair<TSN, Data>> GetChunksForFastRetransmit(
+      size_t bytes_in_packet,
+      bool is_probe = false);
+
+  // Returns only chunks already scheduled for retransmission, bypassing the
+  // GoogCC allowance for one RTO liveness packet. Never pulls new DATA.
+  std::vector<std::pair<TSN, Data>> GetChunksForRtoRetransmit(
       size_t bytes_in_packet);
+
+  std::optional<std::pair<TSN, Data>> GetChunkForProbe(
+      size_t bytes_in_packet,
+      std::span<const TSN> excluded_tsns) const {
+    return outstanding_data_.GetChunkForProbe(bytes_in_packet, excluded_tsns);
+  }
 
   // Returns a list of chunks to send that would fit in one SCTP packet with
   // `bytes_remaining_in_packet` bytes available. This may be further limited by
@@ -91,7 +105,8 @@ class RetransmissionQueue {
   // not expire any chunks.
   std::vector<std::pair<TSN, Data>> GetChunksToSend(
       webrtc::Timestamp now,
-      size_t bytes_remaining_in_packet);
+      size_t bytes_remaining_in_packet,
+      bool is_probe = false);
 
   // Returns the internal state of all queued chunks. This is only used in
   // unit-tests.
@@ -113,6 +128,16 @@ class RetransmissionQueue {
 
   // Overrides the current congestion window size.
   void set_cwnd(size_t cwnd) { cwnd_ = cwnd; }
+  bool set_googcc_send_allowance(size_t bytes) {
+    bool increased = bytes > googcc_send_allowance_;
+    googcc_send_allowance_ = bytes;
+    return increased;
+  }
+  size_t googcc_send_allowance() const { return googcc_send_allowance_; }
+  void ConsumeGoogccSendAllowance(size_t bytes) {
+    googcc_send_allowance_ =
+        bytes >= googcc_send_allowance_ ? 0 : googcc_send_allowance_ - bytes;
+  }
 
   // Returns the current receiver window size.
   size_t rwnd() const { return rwnd_; }
@@ -216,6 +241,7 @@ class RetransmissionQueue {
   const DcSctpOptions options_;
   // If the peer supports RFC3758 - SCTP Partial Reliability Extension.
   const bool partial_reliability_;
+  const bool use_googcc_;
   const absl::string_view log_prefix_;
   // The size of the data chunk (DATA/I-DATA) header that is used.
   const size_t data_chunk_header_size_;
@@ -230,6 +256,7 @@ class RetransmissionQueue {
 
   // Congestion Window. Number of bytes that may be in-flight (sent, not acked).
   size_t cwnd_;
+  size_t googcc_send_allowance_ = std::numeric_limits<size_t>::max();
   // Receive Window. Number of bytes available in the receiver's RX buffer.
   size_t rwnd_;
   // Slow Start Threshold. See RFC4960.

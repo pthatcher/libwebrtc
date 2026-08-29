@@ -33,6 +33,10 @@
 #include "api/sequence_checker.h"
 #include "api/task_queue/task_queue_base.h"
 #include "api/transport/data_channel_transport_interface.h"
+#include "api/transport/goog_cc_factory.h"
+#include "api/units/data_size.h"
+#include "net/dcsctp/packet/chunk/cc_packet_identifier_chunk.h"
+#include "net/dcsctp/packet/sctp_packet.h"
 #include "net/dcsctp/public/dcsctp_message.h"
 #include "net/dcsctp/public/dcsctp_options.h"
 #include "net/dcsctp/public/dcsctp_socket.h"
@@ -60,6 +64,19 @@ namespace webrtc {
 
 namespace {
 using ::dcsctp::SendPacketStatus;
+
+dcsctp::EcnMarking ToDcSctpEcnMarking(EcnMarking ecn) {
+  switch (ecn) {
+    case EcnMarking::kNotEct:
+      return dcsctp::EcnMarking::kNotEct;
+    case EcnMarking::kEct1:
+      return dcsctp::EcnMarking::kEct1;
+    case EcnMarking::kEct0:
+      return dcsctp::EcnMarking::kEct0;
+    case EcnMarking::kCe:
+      return dcsctp::EcnMarking::kCe;
+  }
+}
 
 // When there is packet loss for a long time, the SCTP retry timers will use
 // exponential backoff, which can grow to very long durations and when the
@@ -173,6 +190,9 @@ DcSctpTransport::DcSctpTransport(
 }
 
 DcSctpTransport::~DcSctpTransport() {
+  if (congestion_controller_process_task_.Running()) {
+    congestion_controller_process_task_.Stop();
+  }
   if (socket_) {
     socket_->Close();
   }
@@ -210,6 +230,22 @@ bool DcSctpTransport::Start(const SctpOptions& options) {
   if (socket_ == nullptr) {
     dcsctp::DcSctpOptions dcsctp_options =
         CreateDcSctpOptions(options, env_.field_trials());
+    if (dcsctp_options.enable_congestion_control_feedback &&
+        congestion_controller_ == nullptr) {
+      congestion_controller_ = CreateCongestionController();
+      TimeDelta process_interval = congestion_controller_->process_interval();
+      congestion_controller_process_task_ = RepeatingTaskHandle::DelayedStart(
+          network_thread_, process_interval, [this, process_interval] {
+            DataSize pacer_queue =
+                socket_ == nullptr
+                    ? DataSize::Zero()
+                    : DataSize::Bytes(socket_->total_buffered_amount());
+            congestion_controller_->OnProcessInterval(
+                env_.clock().CurrentTime(), pacer_queue);
+            ApplyCongestionControlUpdate();
+            return process_interval;
+          });
+    }
     if (options.local_init.has_value()) {
       local_init_ = *options.local_init;
     }
@@ -224,6 +260,7 @@ bool DcSctpTransport::Start(const SctpOptions& options) {
 
     socket_ = socket_factory_->Create(
         debug_name_, *this, std::move(packet_observer), dcsctp_options);
+    ApplyCongestionControlUpdate();
   } else {
     if (options.local_port != socket_->options().local_port ||
         options.remote_port != socket_->options().remote_port) {
@@ -466,9 +503,24 @@ SendPacketStatus DcSctpTransport::SendPacketWithStatus(
   RTC_DLOG(LS_VERBOSE) << debug_name_ << "->SendPacket(length=" << data.size()
                        << ")";
 
+  AsyncSocketPacketOptions packet_options;
+  std::optional<dcsctp::SctpPacket> packet =
+      dcsctp::SctpPacket::Parse(data, socket_->options());
+  if (packet.has_value()) {
+    for (const auto& descriptor : packet->descriptors()) {
+      if (descriptor.type == dcsctp::CcPacketIdentifierChunk::kType) {
+        std::optional<dcsctp::CcPacketIdentifierChunk> identifier =
+            dcsctp::CcPacketIdentifierChunk::Parse(descriptor.data);
+        if (identifier.has_value()) {
+          packet_options.packet_id = identifier->sequence_number();
+        }
+        break;
+      }
+    }
+  }
   auto result =
       transport_->SendPacket(reinterpret_cast<const char*>(data.data()),
-                             data.size(), AsyncSocketPacketOptions(), 0);
+                             data.size(), packet_options, 0);
 
   if (result < 0) {
     RTC_LOG(LS_WARNING) << debug_name_ << "->SendPacket(length=" << data.size()
@@ -538,6 +590,75 @@ void DcSctpTransport::OnMessageReceived(dcsctp::DcSctpMessage message) {
   }
 }
 
+void DcSctpTransport::OnCongestionControlFeedback(
+    dcsctp::CongestionControlFeedback feedback) {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  std::optional<TransportPacketsFeedback> adapted_feedback =
+      feedback_adapter_.OnFeedback(std::move(feedback),
+                                   env_.clock().CurrentTime());
+  if (adapted_feedback.has_value() && congestion_controller_ != nullptr) {
+    congestion_controller_->OnFeedback(std::move(*adapted_feedback));
+    ApplyCongestionControlUpdate();
+  }
+}
+
+void DcSctpTransport::OnCongestionControlPacketSent(
+    dcsctp::CongestionControlPacketSent packet) {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  auto lower_layer_size =
+      lower_layer_packet_sizes_.find(packet.sequence_number);
+  if (lower_layer_size == lower_layer_packet_sizes_.end()) {
+    pending_congestion_control_packets_.insert_or_assign(packet.sequence_number,
+                                                         packet);
+    return;
+  }
+  packet.packet_size = lower_layer_size->second;
+  lower_layer_packet_sizes_.erase(lower_layer_size);
+  ProcessCongestionControlPacketSent(packet);
+}
+
+void DcSctpTransport::ProcessCongestionControlPacketSent(
+    dcsctp::CongestionControlPacketSent packet) {
+  std::optional<SentPacket> sent_packet =
+      feedback_adapter_.OnPacketSent(packet);
+  if (sent_packet.has_value() && congestion_controller_ != nullptr) {
+    congestion_controller_->OnPacketSent(std::move(*sent_packet));
+    ApplyCongestionControlUpdate();
+  }
+}
+
+void DcSctpTransport::ApplyCongestionControlUpdate() {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  if (socket_ == nullptr || congestion_controller_ == nullptr) {
+    return;
+  }
+  if (congestion_controller_->target_rate().has_value()) {
+    socket_->SetCongestionControlPacingRate(
+        congestion_controller_->target_rate()->target_rate.bps());
+  }
+  if (congestion_controller_->congestion_window().has_value()) {
+    DataSize window = *congestion_controller_->congestion_window();
+    DataSize in_flight = feedback_adapter_.data_in_flight();
+    socket_->SetCongestionControlSendAllowance(
+        window > in_flight ? (window - in_flight).bytes() : 0);
+  }
+  if (socket_->state() != dcsctp::SocketState::kConnected) {
+    return;
+  }
+  for (const ProbeClusterConfig& cluster :
+       congestion_controller_->TakeProbeClusters()) {
+    socket_->SendCongestionControlProbe(dcsctp::CongestionControlProbe{
+        .target_bitrate_bps =
+            static_cast<uint64_t>(cluster.target_data_rate.bps()),
+        .cluster_id = cluster.id,
+        .min_packet_count = cluster.target_probe_count,
+        .min_bytes = static_cast<size_t>(
+            (cluster.target_data_rate * cluster.target_duration).bytes()),
+        .min_packet_interval = cluster.min_probe_delta,
+    });
+  }
+}
+
 void DcSctpTransport::OnError(dcsctp::ErrorKind error,
                               absl::string_view message) {
   if (error == dcsctp::ErrorKind::kResourceExhaustion) {
@@ -576,6 +697,7 @@ void DcSctpTransport::OnAborted(dcsctp::ErrorKind error,
 void DcSctpTransport::OnConnected() {
   RTC_DCHECK_RUN_ON(network_thread_);
   RTC_DLOG(LS_INFO) << debug_name_ << "->OnConnected().";
+  ApplyCongestionControlUpdate();
   ready_to_send_data_ = true;
   if (on_connected_callback_) {
     on_connected_callback_();
@@ -682,6 +804,15 @@ void DcSctpTransport::ConnectTransportSignals() {
       this, [this](PacketTransportInternal* transport) {
         OnTransportWritableState(transport);
       });
+  transport_->SubscribeSentPacket(
+      this,
+      [this](PacketTransportInternal* transport, const SentPacketInfo& packet) {
+        OnTransportSentPacket(transport, packet);
+      });
+  transport_->SubscribeNetworkRouteChanged(
+      this, [this](std::optional<NetworkRoute> route) {
+        OnNetworkRouteChanged(std::move(route));
+      });
 
   transport_->RegisterReceivedPacketCallback(
       this,
@@ -707,9 +838,85 @@ void DcSctpTransport::DisconnectTransportSignals() {
     return;
   }
   transport_->UnsubscribeWritableState(this);
+  transport_->UnsubscribeSentPacket(this);
+  transport_->UnsubscribeNetworkRouteChanged(this);
   transport_->DeregisterReceivedPacketCallback(this);
   transport_->SetOnCloseCallback(nullptr);
   transport_->UnsubscribeDtlsTransportState(this);
+}
+
+std::unique_ptr<DcSctpCongestionController>
+DcSctpTransport::CreateCongestionController() {
+  return std::make_unique<DcSctpCongestionController>(
+      env_,
+      std::make_unique<GoogCcNetworkControllerFactory>(GoogCcFactoryConfig{
+          .rfc_8888_feedback_negotiated = true,
+      }),
+      env_.clock().CurrentTime());
+}
+
+void DcSctpTransport::OnNetworkRouteChanged(std::optional<NetworkRoute> route) {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  if (!route.has_value()) {
+    if (congestion_controller_ != nullptr) {
+      congestion_controller_->OnNetworkAvailability(false,
+                                                    env_.clock().CurrentTime());
+    }
+    return;
+  }
+  if (!current_network_route_.has_value()) {
+    current_network_route_ = route;
+    return;
+  }
+  if (*current_network_route_ == *route) {
+    return;
+  }
+  current_network_route_ = route;
+  ResetCongestionControlForRouteChange();
+}
+
+void DcSctpTransport::ResetCongestionControlForRouteChange() {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  if (congestion_controller_ == nullptr) {
+    return;
+  }
+  RTC_LOG(LS_INFO) << debug_name_ << " resetting congestion control for new "
+                   << "ICE route";
+  if (socket_ != nullptr) {
+    socket_->ResetCongestionControlOnRouteChange();
+  }
+  feedback_adapter_.Reset();
+  lower_layer_packet_sizes_.clear();
+  pending_congestion_control_packets_.clear();
+  congestion_controller_ = CreateCongestionController();
+  congestion_controller_->OnNetworkAvailability(
+      current_network_route_.has_value() && current_network_route_->connected &&
+          transport_ != nullptr && transport_->writable(),
+      env_.clock().CurrentTime());
+  ApplyCongestionControlUpdate();
+}
+
+void DcSctpTransport::OnTransportSentPacket(PacketTransportInternal* transport,
+                                            const SentPacketInfo& packet) {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  RTC_DCHECK_EQ(transport_, transport);
+  if (packet.packet_id < 0 ||
+      packet.packet_id > std::numeric_limits<uint32_t>::max()) {
+    return;
+  }
+  lower_layer_packet_sizes_.insert_or_assign(
+      static_cast<uint32_t>(packet.packet_id),
+      packet.info.packet_size_bytes + packet.info.turn_overhead_bytes +
+          packet.info.ip_overhead_bytes);
+  uint32_t sequence_number = static_cast<uint32_t>(packet.packet_id);
+  auto pending = pending_congestion_control_packets_.find(sequence_number);
+  if (pending != pending_congestion_control_packets_.end()) {
+    dcsctp::CongestionControlPacketSent sent = pending->second;
+    sent.packet_size = lower_layer_packet_sizes_[sequence_number];
+    pending_congestion_control_packets_.erase(pending);
+    lower_layer_packet_sizes_.erase(sequence_number);
+    ProcessCongestionControlPacketSent(sent);
+  }
 }
 
 void DcSctpTransport::OnTransportWritableState(
@@ -722,6 +929,10 @@ void DcSctpTransport::OnTransportWritableState(
                        << (socket_ ? std::to_string(
                                          static_cast<int>(socket_->state()))
                                    : "UNSET");
+  if (congestion_controller_ != nullptr) {
+    congestion_controller_->OnNetworkAvailability(transport->writable(),
+                                                  env_.clock().CurrentTime());
+  }
   MaybeConnectSocket();
 }
 
@@ -761,7 +972,12 @@ void DcSctpTransport::OnTransportReadPacket(
                               remote_init_.has_value() &&
                               socket_->state() == dcsctp::SocketState::kClosed;
   if (socket_ && !snap_pending_connect) {
-    socket_->ReceivePacket(packet.payload());
+    socket_->ReceivePacket(packet.payload(),
+                           dcsctp::PacketReceiveMetadata{
+                               .arrival_time = packet.arrival_time().value_or(
+                                   env_.clock().CurrentTime()),
+                               .ecn = ToDcSctpEcnMarking(packet.ecn()),
+                           });
     return;
   }
 
@@ -769,8 +985,15 @@ void DcSctpTransport::OnTransportReadPacket(
   if (early_received_packets_.size() >= kMaxEarlyReceivedPackets) {
     early_received_packets_.erase(early_received_packets_.begin());
   }
-  early_received_packets_.emplace_back(packet.payload().data(),
-                                       packet.payload().size());
+  early_received_packets_.push_back(EarlyReceivedPacket{
+      .payload = Buffer(packet.payload().data(), packet.payload().size()),
+      .metadata =
+          dcsctp::PacketReceiveMetadata{
+              .arrival_time =
+                  packet.arrival_time().value_or(env_.clock().CurrentTime()),
+              .ecn = ToDcSctpEcnMarking(packet.ecn()),
+          },
+  });
 }
 
 void DcSctpTransport::MaybeConnectSocket() {
@@ -789,11 +1012,13 @@ void DcSctpTransport::MaybeConnectSocket() {
     }
     socket_->ConnectWithConnectionToken(*local_init_, *remote_init_);
     // Replay any datachannel packets that arrived before the socket existed.
-    std::vector<webrtc::Buffer> packets = std::move(early_received_packets_);
+    std::vector<EarlyReceivedPacket> packets =
+        std::move(early_received_packets_);
     early_received_packets_.clear();
-    for (const webrtc::Buffer& packet : packets) {
-      socket_->ReceivePacket(
-          std::span<const uint8_t>(packet.data(), packet.size()));
+    for (const EarlyReceivedPacket& packet : packets) {
+      socket_->ReceivePacket(std::span<const uint8_t>(packet.payload.data(),
+                                                      packet.payload.size()),
+                             packet.metadata);
     }
   }
 }
@@ -816,6 +1041,12 @@ dcsctp::DcSctpOptions DcSctpTransport::CreateDcSctpOptions(
   dcsctp_options.max_send_buffer_size = std::numeric_limits<size_t>::max();
   dcsctp_options.enable_message_interleaving =
       field_trials.IsEnabled("WebRTC-DataChannelMessageInterleaving");
+  dcsctp_options.enable_congestion_control_feedback =
+      field_trials.IsEnabled("WebRTC-DataChannelCongestionControlFeedback");
+  if (dcsctp_options.enable_congestion_control_feedback) {
+    dcsctp_options.congestion_control_mode =
+        dcsctp::CongestionControlMode::kGoogCc;
+  }
 
   return dcsctp_options;
 }

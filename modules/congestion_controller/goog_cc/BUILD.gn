@@ -471,5 +471,13 @@ if (rtc_include_tests) {
         ":trendline_estimator_unittest",
       ]
     }
+
+    rtc_test("goog_cc_network_control_tests") {
+      testonly = true
+      deps = [
+        ":goog_cc_network_control_unittest",
+        "../../../test:test_support",
+      ]
+    }
   }
 }

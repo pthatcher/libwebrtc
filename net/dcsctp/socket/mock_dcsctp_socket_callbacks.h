@@ -104,6 +104,14 @@ class MockDcSctpSocketCallbacks : public DcSctpSocketCallbacks {
   MOCK_METHOD(void, OnMessageReceived, (DcSctpMessage message), (override));
   MOCK_METHOD(void, OnMessageReady, (), (override));
   MOCK_METHOD(void,
+              OnCongestionControlFeedback,
+              (CongestionControlFeedback feedback),
+              (override));
+  MOCK_METHOD(void,
+              OnCongestionControlPacketSent,
+              (CongestionControlPacketSent packet),
+              (override));
+  MOCK_METHOD(void,
               OnError,
               (ErrorKind error, absl::string_view message),
               (override));

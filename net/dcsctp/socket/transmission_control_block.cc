@@ -11,7 +11,9 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -24,14 +26,19 @@
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
 #include "net/dcsctp/common/internal_types.h"
+#include "net/dcsctp/common/math.h"
+#include "net/dcsctp/packet/chunk/cc_feedback_chunk.h"
+#include "net/dcsctp/packet/chunk/cc_packet_identifier_chunk.h"
 #include "net/dcsctp/packet/chunk/data_chunk.h"
 #include "net/dcsctp/packet/chunk/idata_chunk.h"
+#include "net/dcsctp/packet/chunk/padding_chunk.h"
 #include "net/dcsctp/packet/chunk/reconfig_chunk.h"
 #include "net/dcsctp/packet/sctp_packet.h"
 #include "net/dcsctp/public/dcsctp_handover_state.h"
 #include "net/dcsctp/public/dcsctp_options.h"
 #include "net/dcsctp/public/dcsctp_socket.h"
 #include "net/dcsctp/public/types.h"
+#include "net/dcsctp/rx/cc_feedback_tracker.h"
 #include "net/dcsctp/rx/data_tracker.h"
 #include "net/dcsctp/rx/reassembly_queue.h"
 #include "net/dcsctp/socket/capabilities.h"
@@ -87,6 +94,25 @@ TransmissionControlBlock::TransmissionControlBlock(
                        /*max_restarts=*/0,
                        /*max_backoff_duration=*/TimeDelta::PlusInfinity(),
                        webrtc::TaskQueueBase::DelayPrecision::kHigh))),
+      cc_feedback_timer_(timer_manager_.CreateTimer(
+          "cc-feedback",
+          absl::bind_front(&TransmissionControlBlock::OnCcFeedbackTimerExpiry,
+                           this),
+          TimerOptions(
+              options.congestion_control_feedback_interval.ToTimeDelta(),
+              TimerBackoffAlgorithm::kExponential,
+              /*max_restarts=*/0,
+              /*max_backoff_duration=*/TimeDelta::PlusInfinity(),
+              webrtc::TaskQueueBase::DelayPrecision::kHigh))),
+      pacing_timer_(timer_manager_.CreateTimer(
+          "cc-pacing",
+          absl::bind_front(&TransmissionControlBlock::OnPacingTimerExpiry,
+                           this),
+          TimerOptions(TimeDelta::Millis(1),
+                       TimerBackoffAlgorithm::kFixed,
+                       /*max_restarts=*/0,
+                       /*max_backoff_duration=*/TimeDelta::PlusInfinity(),
+                       webrtc::TaskQueueBase::DelayPrecision::kHigh))),
       my_verification_tag_(my_verification_tag),
       my_initial_tsn_(my_initial_tsn),
       peer_verification_tag_(peer_verification_tag),
@@ -94,6 +120,10 @@ TransmissionControlBlock::TransmissionControlBlock(
       tie_tag_(tie_tag),
       is_connection_established_(std::move(is_connection_established)),
       packet_sender_(packet_sender),
+      next_cc_packet_sequence_number_(
+          capabilities.congestion_control_feedback
+              ? callbacks.GetRandomInt(0, std::numeric_limits<uint32_t>::max())
+              : 0),
       rto_(options),
       tx_error_counter_(log_prefix, options),
       data_tracker_(log_prefix, delayed_ack_timer_.get(), peer_initial_tsn),
@@ -111,7 +141,10 @@ TransmissionControlBlock::TransmissionControlBlock(
           *t3_rtx_,
           options,
           capabilities.partial_reliability,
-          capabilities.message_interleaving),
+          capabilities.message_interleaving,
+          capabilities.congestion_control_feedback &&
+              options.congestion_control_mode ==
+                  CongestionControlMode::kGoogCc),
       stream_reset_handler_(log_prefix,
                             this,
                             &timer_manager,
@@ -147,7 +180,13 @@ TimeDelta TransmissionControlBlock::OnRtxTimerExpiry() {
   } else {
     if (IncrementTxErrorCounter("t3-rtx expired")) {
       retransmission_queue_.HandleT3RtxTimerExpiry();
-      SendBufferedPackets(now);
+      if (capabilities_.congestion_control_feedback &&
+          options_.congestion_control_mode == CongestionControlMode::kGoogCc) {
+        rto_retransmission_pending_ = true;
+        MaybeSendRtoRetransmission(now);
+      } else {
+        SendBufferedPackets(now);
+      }
     }
   }
   return TimeDelta::Zero();
@@ -157,6 +196,280 @@ TimeDelta TransmissionControlBlock::OnDelayedAckTimerExpiry() {
   data_tracker_.HandleDelayedAckTimerExpiry();
   MaybeSendSack();
   return TimeDelta::Zero();
+}
+
+TimeDelta TransmissionControlBlock::OnCcFeedbackTimerExpiry() {
+  std::optional<CcFeedbackChunk> feedback =
+      cc_feedback_tracker_.CreateFeedback(callbacks_.Now());
+  if (feedback.has_value()) {
+    SctpPacket::Builder builder = PacketBuilder();
+    builder.Add(*feedback);
+    Send(builder);
+  }
+  if (cc_feedback_tracker_.has_pending_feedback()) {
+    cc_feedback_timer_->Start();
+  }
+  return TimeDelta::Zero();
+}
+
+TimeDelta TransmissionControlBlock::OnPacingTimerExpiry() {
+  if (rto_retransmission_pending_) {
+    MaybeSendRtoRetransmission(callbacks_.Now());
+  } else if (!pending_probes_.empty()) {
+    SendNextProbePacket();
+  } else {
+    MaybeSendFastRetransmit();
+    SendBufferedPackets(callbacks_.Now());
+  }
+  return TimeDelta::Zero();
+}
+
+void TransmissionControlBlock::SetCongestionControlPacingRate(
+    uint64_t bits_per_second) {
+  congestion_control_pacing_rate_bps_ = bits_per_second;
+  if (bits_per_second == 0) {
+    pacing_timer_->Stop();
+    next_paced_send_time_ = Timestamp::MinusInfinity();
+  }
+}
+
+void TransmissionControlBlock::SendCongestionControlProbe(
+    CongestionControlProbe probe) {
+  if (!capabilities_.congestion_control_feedback ||
+      probe.target_bitrate_bps == 0 || probe.min_packet_count <= 0 ||
+      probe.min_bytes == 0 || probe.min_packet_interval <= TimeDelta::Zero()) {
+    return;
+  }
+  pending_probes_.push_back(PendingProbe{.config = probe});
+  if (!pacing_timer_->is_running() && pending_probes_.size() == 1) {
+    SendNextProbePacket();
+  }
+}
+
+void TransmissionControlBlock::ResetCongestionControlOnRouteChange() {
+  pacing_timer_->Stop();
+  cc_feedback_timer_->Stop();
+  pending_probes_.clear();
+  rto_retransmission_pending_ = false;
+  congestion_control_pacing_rate_bps_ = 0;
+  next_paced_send_time_ = Timestamp::MinusInfinity();
+  retransmission_queue_.set_googcc_send_allowance(0);
+  cc_feedback_tracker_.Reset();
+  next_cc_packet_sequence_number_ = CcPacketSequenceNumber(
+      callbacks_.GetRandomInt(0, std::numeric_limits<uint32_t>::max()));
+}
+
+void TransmissionControlBlock::ObserveCcPacket(
+    CcPacketSequenceNumber sequence_number,
+    Timestamp arrival_time,
+    EcnMarking ecn) {
+  if (!capabilities_.congestion_control_feedback) {
+    return;
+  }
+  cc_feedback_tracker_.Observe(sequence_number, arrival_time, ecn);
+  if (!cc_feedback_timer_->is_running()) {
+    cc_feedback_timer_->Start();
+  }
+}
+
+size_t TransmissionControlBlock::BytesAvailableForData(
+    const SctpPacket::Builder& builder) const {
+  size_t bytes = builder.bytes_remaining();
+  if (!capabilities_.congestion_control_feedback) {
+    return bytes;
+  }
+  bytes = bytes < CcPacketIdentifierChunkConfig::kHeaderSize
+              ? 0
+              : bytes - CcPacketIdentifierChunkConfig::kHeaderSize;
+  if (options_.congestion_control_mode == CongestionControlMode::kGoogCc) {
+    size_t current_packet_size =
+        builder.empty()
+            ? SctpPacket::kHeaderSize
+            : RoundDownTo4(options_.mtu) - builder.bytes_remaining();
+    size_t fixed_bytes =
+        current_packet_size + CcPacketIdentifierChunkConfig::kHeaderSize;
+    size_t allowance = retransmission_queue_.googcc_send_allowance();
+    size_t allowance_for_data =
+        allowance > fixed_bytes ? allowance - fixed_bytes : 0;
+    bytes = std::min(bytes, RoundDownTo4(allowance_for_data));
+  }
+  return bytes;
+}
+
+void TransmissionControlBlock::IncrementCcPacketSequenceNumber() {
+  next_cc_packet_sequence_number_ =
+      CcPacketSequenceNumber(*next_cc_packet_sequence_number_ + 1);
+}
+
+bool TransmissionControlBlock::WaitForPacing(SctpPacket::Builder& builder,
+                                             Timestamp now) {
+  if (!capabilities_.congestion_control_feedback ||
+      congestion_control_pacing_rate_bps_ == 0 ||
+      now >= next_paced_send_time_) {
+    return false;
+  }
+  if (!builder.empty()) {
+    packet_sender_.Send(
+        builder, /*write_checksum=*/!capabilities_.zero_checksum_enabled());
+  }
+  pacing_timer_->set_duration(
+      std::max(next_paced_send_time_ - now, TimeDelta::Millis(1)));
+  pacing_timer_->Start();
+  return true;
+}
+
+void TransmissionControlBlock::OnPacedPacketSent(size_t packet_size,
+                                                 Timestamp now) {
+  if (congestion_control_pacing_rate_bps_ == 0) {
+    return;
+  }
+  int64_t interval_us = (static_cast<int64_t>(packet_size) * 8 * 1'000'000 +
+                         congestion_control_pacing_rate_bps_ - 1) /
+                        congestion_control_pacing_rate_bps_;
+  next_paced_send_time_ =
+      std::max(now, next_paced_send_time_) +
+      std::max(TimeDelta::Micros(interval_us), TimeDelta::Millis(1));
+}
+
+void TransmissionControlBlock::MaybeSendRtoRetransmission(Timestamp now) {
+  SctpPacket::Builder builder = PacketBuilder();
+  if (WaitForPacing(builder, now)) {
+    return;
+  }
+  size_t retransmission_bytes = builder.bytes_remaining();
+  retransmission_bytes =
+      retransmission_bytes < CcPacketIdentifierChunkConfig::kHeaderSize
+          ? 0
+          : retransmission_bytes - CcPacketIdentifierChunkConfig::kHeaderSize;
+  auto chunks =
+      retransmission_queue_.GetChunksForRtoRetransmit(retransmission_bytes);
+  rto_retransmission_pending_ = false;
+  if (chunks.empty()) {
+    return;
+  }
+  builder.Add(CcPacketIdentifierChunk(*next_cc_packet_sequence_number_));
+  for (auto& [tsn, data] : chunks) {
+    if (capabilities_.message_interleaving) {
+      builder.Add(IDataChunk(tsn, std::move(data), false));
+    } else {
+      builder.Add(DataChunk(tsn, std::move(data), false));
+    }
+  }
+  size_t packet_size = RoundDownTo4(options_.mtu) - builder.bytes_remaining();
+  if (packet_sender_.Send(
+          builder,
+          /*write_checksum=*/!capabilities_.zero_checksum_enabled())) {
+    OnPacedPacketSent(packet_size, now);
+    ReportCcPacketSent(packet_size);
+    IncrementCcPacketSequenceNumber();
+  }
+}
+
+void TransmissionControlBlock::ReportCcPacketSent(
+    size_t packet_size,
+    const CongestionControlProbe* probe,
+    int32_t probe_bytes_sent) {
+  retransmission_queue_.ConsumeGoogccSendAllowance(packet_size);
+  CongestionControlPacketSent sent{
+      .sequence_number = *next_cc_packet_sequence_number_,
+      .send_time = callbacks_.Now(),
+      .packet_size = packet_size,
+  };
+  if (probe != nullptr) {
+    sent.probe_bitrate_bps = probe->target_bitrate_bps;
+    sent.probe_cluster_id = probe->cluster_id;
+    sent.probe_cluster_min_probes = probe->min_packet_count;
+    sent.probe_cluster_min_bytes = static_cast<int32_t>(std::min<size_t>(
+        probe->min_bytes, std::numeric_limits<int32_t>::max()));
+    sent.probe_cluster_bytes_sent = probe_bytes_sent;
+  }
+  callbacks_.OnCongestionControlPacketSent(sent);
+}
+
+void TransmissionControlBlock::SendNextProbePacket() {
+  if (pending_probes_.empty()) {
+    return;
+  }
+
+  PendingProbe& probe = pending_probes_.front();
+  int32_t packets_remaining =
+      std::max(1, probe.config.min_packet_count - probe.packets_sent);
+  size_t bytes_remaining = probe.config.min_bytes > probe.bytes_sent
+                               ? probe.config.min_bytes - probe.bytes_sent
+                               : 0;
+  constexpr size_t kProbePacketOverhead =
+      SctpPacket::kHeaderSize + CcPacketIdentifierChunkConfig::kHeaderSize +
+      PaddingChunkConfig::kHeaderSize;
+  size_t target_packet_size = RoundUpTo4(
+      std::max(kProbePacketOverhead,
+               (bytes_remaining + packets_remaining - 1) / packets_remaining));
+  target_packet_size = std::min(target_packet_size, RoundDownTo4(options_.mtu));
+
+  SctpPacket::Builder builder = PacketBuilder();
+  builder.Add(CcPacketIdentifierChunk(*next_cc_packet_sequence_number_));
+  size_t packet_bytes_remaining = target_packet_size - SctpPacket::kHeaderSize -
+                                  CcPacketIdentifierChunkConfig::kHeaderSize;
+  size_t chunk_budget =
+      std::min(builder.bytes_remaining(), packet_bytes_remaining);
+  auto chunks = retransmission_queue_.has_data_to_be_fast_retransmitted()
+                    ? retransmission_queue_.GetChunksForFastRetransmit(
+                          chunk_budget, /*is_probe=*/true)
+                    : retransmission_queue_.GetChunksToSend(callbacks_.Now(),
+                                                            chunk_budget,
+                                                            /*is_probe=*/true);
+  for (auto& [tsn, data] : chunks) {
+    if (capabilities_.message_interleaving) {
+      builder.Add(IDataChunk(tsn, std::move(data), false));
+    } else {
+      builder.Add(DataChunk(tsn, std::move(data), false));
+    }
+  }
+
+  size_t current_packet_size =
+      RoundDownTo4(options_.mtu) - builder.bytes_remaining();
+  if (chunks.empty() && current_packet_size < target_packet_size) {
+    std::optional<std::pair<TSN, Data>> redundant =
+        retransmission_queue_.GetChunkForProbe(
+            target_packet_size - current_packet_size, probe.redundant_tsns);
+    if (redundant.has_value()) {
+      probe.redundant_tsns.push_back(redundant->first);
+      if (capabilities_.message_interleaving) {
+        builder.Add(
+            IDataChunk(redundant->first, std::move(redundant->second), false));
+      } else {
+        builder.Add(
+            DataChunk(redundant->first, std::move(redundant->second), false));
+      }
+      current_packet_size =
+          RoundDownTo4(options_.mtu) - builder.bytes_remaining();
+    }
+  }
+  if (current_packet_size < target_packet_size) {
+    size_t remaining = target_packet_size - current_packet_size;
+    if (remaining >= PaddingChunkConfig::kHeaderSize) {
+      builder.Add(PaddingChunk(remaining - PaddingChunkConfig::kHeaderSize));
+    }
+  }
+  bool sent = packet_sender_.Send(
+      builder, /*write_checksum=*/!capabilities_.zero_checksum_enabled());
+  if (sent) {
+    probe.packets_sent++;
+    probe.bytes_sent += target_packet_size;
+    ReportCcPacketSent(target_packet_size, &probe.config,
+                       static_cast<int32_t>(probe.bytes_sent));
+    IncrementCcPacketSequenceNumber();
+  }
+
+  bool complete = probe.packets_sent >= probe.config.min_packet_count &&
+                  probe.bytes_sent >= probe.config.min_bytes;
+  TimeDelta interval = std::max(probe.config.min_packet_interval,
+                                TimeDelta::Seconds(target_packet_size * 8) /
+                                    probe.config.target_bitrate_bps);
+  if (complete) {
+    pending_probes_.pop_front();
+  }
+  pacing_timer_->set_duration(interval);
+  pacing_timer_->Start();
 }
 
 void TransmissionControlBlock::MaybeSendSack() {
@@ -189,7 +502,16 @@ void TransmissionControlBlock::MaybeSendForwardTsn(SctpPacket::Builder& builder,
 }
 
 void TransmissionControlBlock::MaybeSendFastRetransmit() {
+  if (!pending_probes_.empty()) {
+    return;
+  }
   if (!retransmission_queue_.has_data_to_be_fast_retransmitted()) {
+    return;
+  }
+
+  SctpPacket::Builder builder(peer_verification_tag_, options_);
+  Timestamp now = callbacks_.Now();
+  if (WaitForPacing(builder, now)) {
     return;
   }
 
@@ -202,9 +524,14 @@ void TransmissionControlBlock::MaybeSendFastRetransmit() {
   // ignore the value of cwnd and SHOULD NOT delay retransmission for this
   // single packet."
 
-  SctpPacket::Builder builder(peer_verification_tag_, options_);
   auto chunks = retransmission_queue_.GetChunksForFastRetransmit(
-      builder.bytes_remaining());
+      BytesAvailableForData(builder));
+  if (chunks.empty()) {
+    return;
+  }
+  if (capabilities_.congestion_control_feedback) {
+    builder.Add(CcPacketIdentifierChunk(*next_cc_packet_sequence_number_));
+  }
   for (auto& [tsn, data] : chunks) {
     if (capabilities_.message_interleaving) {
       builder.Add(IDataChunk(tsn, std::move(data), false));
@@ -212,12 +539,35 @@ void TransmissionControlBlock::MaybeSendFastRetransmit() {
       builder.Add(DataChunk(tsn, std::move(data), false));
     }
   }
-  Send(builder);
+  size_t packet_size = RoundDownTo4(options_.mtu) - builder.bytes_remaining();
+  if (packet_sender_.Send(
+          builder,
+          /*write_checksum=*/!capabilities_.zero_checksum_enabled()) &&
+      capabilities_.congestion_control_feedback) {
+    OnPacedPacketSent(packet_size, now);
+    ReportCcPacketSent(packet_size);
+    IncrementCcPacketSequenceNumber();
+  }
 }
 
 void TransmissionControlBlock::SendBufferedPackets(SctpPacket::Builder& builder,
                                                    Timestamp now) {
+  if (!pending_probes_.empty()) {
+    if (!pacing_timer_->is_running()) {
+      SendNextProbePacket();
+    }
+    return;
+  }
+  if (retransmission_queue_.has_data_to_be_fast_retransmitted()) {
+    MaybeSendFastRetransmit();
+    if (retransmission_queue_.has_data_to_be_fast_retransmitted()) {
+      return;
+    }
+  }
   for (int packet_idx = 0; packet_idx < options_.max_burst; ++packet_idx) {
+    if (WaitForPacing(builder, now)) {
+      return;
+    }
     // Only add control chunks to the first packet that is sent, if sending
     // multiple packets in one go (as allowed by the congestion window).
     if (packet_idx == 0) {
@@ -247,8 +597,8 @@ void TransmissionControlBlock::SendBufferedPackets(SctpPacket::Builder& builder,
       }
     }
 
-    auto chunks =
-        retransmission_queue_.GetChunksToSend(now, builder.bytes_remaining());
+    auto chunks = retransmission_queue_.GetChunksToSend(
+        now, BytesAvailableForData(builder));
 
     if (!chunks.empty()) {
       // https://datatracker.ietf.org/doc/html/rfc9260#section-8.3
@@ -258,6 +608,9 @@ void TransmissionControlBlock::SendBufferedPackets(SctpPacket::Builder& builder,
 
     bool set_immediate_sack_bit =
         cwnd() < (options_.immediate_sack_under_cwnd_mtus * options_.mtu);
+    if (!chunks.empty() && capabilities_.congestion_control_feedback) {
+      builder.Add(CcPacketIdentifierChunk(*next_cc_packet_sequence_number_));
+    }
     for (auto& [tsn, data] : chunks) {
       if (capabilities_.message_interleaving) {
         builder.Add(IDataChunk(tsn, std::move(data), set_immediate_sack_bit));
@@ -272,8 +625,14 @@ void TransmissionControlBlock::SendBufferedPackets(SctpPacket::Builder& builder,
     // ECHO chunk."
     bool write_checksum = !capabilities_.zero_checksum_enabled() ||
                           cookie_echo_chunk_.has_value();
+    size_t packet_size = RoundDownTo4(options_.mtu) - builder.bytes_remaining();
     if (!packet_sender_.Send(builder, write_checksum)) {
       break;
+    }
+    if (!chunks.empty() && capabilities_.congestion_control_feedback) {
+      OnPacedPacketSent(packet_size, now);
+      ReportCcPacketSent(packet_size);
+      IncrementCcPacketSequenceNumber();
     }
 
     if (cookie_echo_chunk_.has_value()) {
@@ -301,6 +660,9 @@ std::string TransmissionControlBlock::ToString() const {
   if (capabilities_.reconfig) {
     sb << "Reconfig,";
   }
+  if (capabilities_.congestion_control_feedback) {
+    sb << "CCFB,";
+  }
   if (capabilities_.zero_checksum_enabled()) {
     sb << "ZeroChecksum,";
   }
@@ -316,6 +678,12 @@ HandoverReadinessStatus TransmissionControlBlock::GetHandoverReadiness() const {
   status.Add(stream_reset_handler_.GetHandoverReadiness());
   status.Add(reassembly_queue_.GetHandoverReadiness());
   status.Add(retransmission_queue_.GetHandoverReadiness());
+  if (cc_feedback_tracker_.has_pending_feedback()) {
+    status.Add(HandoverUnreadinessReason::kCcFeedbackPending);
+  }
+  if (!pending_probes_.empty()) {
+    status.Add(HandoverUnreadinessReason::kCcProbePending);
+  }
   return status;
 }
 
@@ -325,6 +693,8 @@ void TransmissionControlBlock::AddHandoverState(
   state.capabilities.partial_reliability = capabilities_.partial_reliability;
   state.capabilities.message_interleaving = capabilities_.message_interleaving;
   state.capabilities.reconfig = capabilities_.reconfig;
+  state.capabilities.congestion_control_feedback =
+      capabilities_.congestion_control_feedback;
   state.capabilities.zero_checksum = capabilities_.zero_checksum_enabled();
   state.capabilities.negotiated_maximum_incoming_streams =
       capabilities_.negotiated_maximum_incoming_streams;
@@ -336,6 +706,8 @@ void TransmissionControlBlock::AddHandoverState(
   state.my_initial_tsn = my_initial_tsn().value();
   state.peer_initial_tsn = peer_initial_tsn().value();
   state.tie_tag = tie_tag().value();
+  state.tx.next_cc_packet_sequence_number =
+      next_cc_packet_sequence_number_.value();
 
   data_tracker_.AddHandoverState(state);
   stream_reset_handler_.AddHandoverState(state);
@@ -346,6 +718,8 @@ void TransmissionControlBlock::AddHandoverState(
 void TransmissionControlBlock::RestoreFromState(
     webrtc::Timestamp now,
     const DcSctpSocketHandoverState& state) {
+  next_cc_packet_sequence_number_ =
+      CcPacketSequenceNumber(state.tx.next_cc_packet_sequence_number);
   data_tracker_.RestoreFromState(state);
   retransmission_queue_.RestoreFromState(now, state);
   reassembly_queue_.RestoreFromState(state);

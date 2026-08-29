@@ -26,6 +26,8 @@ struct Capabilities {
   bool message_interleaving = false;
   // RFC6525 Stream Reconfiguration
   bool reconfig = false;
+  // Experimental receiver-timestamp congestion-control feedback.
+  bool congestion_control_feedback = false;
   // https://datatracker.ietf.org/doc/draft-ietf-tsvwg-sctp-zero-checksum/
   ZeroChecksumAlternateErrorDetectionMethod zero_checksum_method =
       ZeroChecksumAlternateErrorDetectionMethod::None();
@@ -45,6 +47,9 @@ struct Capabilities {
     negotiated.message_interleaving =
         message_interleaving && options.enable_message_interleaving;
     negotiated.reconfig = reconfig;
+    negotiated.congestion_control_feedback =
+        congestion_control_feedback &&
+        options.enable_congestion_control_feedback;
     if (zero_checksum_method ==
         options.zero_checksum_alternate_error_detection_method) {
       negotiated.zero_checksum_method = zero_checksum_method;

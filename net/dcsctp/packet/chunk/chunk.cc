@@ -26,6 +26,7 @@
 #include "net/dcsctp/packet/chunk/iforward_tsn_chunk.h"
 #include "net/dcsctp/packet/chunk/init_ack_chunk.h"
 #include "net/dcsctp/packet/chunk/init_chunk.h"
+#include "net/dcsctp/packet/chunk/padding_chunk.h"
 #include "net/dcsctp/packet/chunk/reconfig_chunk.h"
 #include "net/dcsctp/packet/chunk/sack_chunk.h"
 #include "net/dcsctp/packet/chunk/shutdown_ack_chunk.h"
@@ -73,6 +74,7 @@ std::string DebugConvertChunkToString(std::span<const uint8_t> data) {
         !ParseAndPrint<ShutdownCompleteChunk>(chunk_type, data, sb) &&
         !ParseAndPrint<ReConfigChunk>(chunk_type, data, sb) &&
         !ParseAndPrint<ForwardTsnChunk>(chunk_type, data, sb) &&
+        !ParseAndPrint<PaddingChunk>(chunk_type, data, sb) &&
         !ParseAndPrint<IDataChunk>(chunk_type, data, sb) &&
         !ParseAndPrint<IForwardTsnChunk>(chunk_type, data, sb)) {
       sb << "Unhandled chunk type: " << static_cast<int>(chunk_type);

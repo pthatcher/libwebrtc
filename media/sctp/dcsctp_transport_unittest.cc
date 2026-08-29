@@ -20,6 +20,7 @@
 
 #include "absl/functional/bind_front.h"
 #include "api/environment/environment.h"
+#include "api/field_trials.h"
 #include "api/priority.h"
 #include "api/rtc_error.h"
 #include "api/transport/data_channel_transport_interface.h"
@@ -37,6 +38,7 @@
 #include "rtc_base/thread.h"
 #include "system_wrappers/include/clock.h"
 #include "test/create_test_environment.h"
+#include "test/create_test_field_trials.h"
 #include "test/gmock.h"
 #include "test/gtest.h"
 #include "test/run_loop.h"
@@ -45,6 +47,7 @@ using ::testing::_;
 using ::testing::ByMove;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
+using ::testing::Field;
 using ::testing::InSequence;
 using ::testing::NiceMock;
 using ::testing::Return;
@@ -83,19 +86,26 @@ class PacketInjectableFakeDtlsTransport : public FakeDtlsTransport {
  public:
   using FakeDtlsTransport::FakeDtlsTransport;
 
-  void InjectDecryptedPacket(std::span<const uint8_t> payload) {
+  void InjectDecryptedPacket(
+      std::span<const uint8_t> payload,
+      std::optional<Timestamp> arrival_time = std::nullopt,
+      EcnMarking ecn = EcnMarking::kNotEct) {
     NotifyPacketReceived(ReceivedIpPacket(payload, SocketAddress(),
-                                          /*arrival_time=*/std::nullopt,
-                                          EcnMarking::kNotEct,
+                                          arrival_time, ecn,
                                           ReceivedIpPacket::kDtlsDecrypted));
   }
 };
 
 class Peer {
  public:
-  Peer()
+  explicit Peer(bool enable_congestion_control_feedback = false)
       : simulated_clock_(1000),
-        env_(CreateTestEnvironment({.time = &simulated_clock_})),
+        field_trials_(CreateTestFieldTrials(
+            enable_congestion_control_feedback
+                ? "WebRTC-DataChannelCongestionControlFeedback/Enabled/"
+                : "")),
+        env_(CreateTestEnvironment(
+            {.field_trials = &field_trials_, .time = &simulated_clock_})),
         fake_dtls_transport_(env_, kTransportName, kComponent) {
     auto socket_ptr = std::make_unique<dcsctp::MockDcSctpSocket>();
     socket_ = socket_ptr.get();
@@ -113,6 +123,7 @@ class Peer {
   }
 
   SimulatedClock simulated_clock_;
+  FieldTrials field_trials_;
   Environment env_;
   PacketInjectableFakeDtlsTransport fake_dtls_transport_;
   dcsctp::MockDcSctpSocket* socket_;
@@ -134,6 +145,68 @@ TEST(DcSctpTransportTest, OpenSequence) {
   EXPECT_CALL(peer_a.sink_, OnMaxMessageSize(32 * 1024));
   peer_a.sctp_transport_->Start(
       {.local_port = 5000, .remote_port = 5000, .max_message_size = 32 * 1024});
+}
+
+TEST(DcSctpTransportTest, StartsInitialProbesAfterConnection) {
+  test::RunLoop main_thread;
+  Peer peer(true);
+  peer.fake_dtls_transport_.SetWritable(true);
+  dcsctp::SocketState state = dcsctp::SocketState::kClosed;
+  ON_CALL(*peer.socket_, state).WillByDefault(ReturnPointee(&state));
+
+  EXPECT_CALL(*peer.socket_, SetCongestionControlPacingRate(300'000))
+      .Times(testing::AtLeast(1));
+  EXPECT_CALL(*peer.socket_, SendCongestionControlProbe)
+      .Times(2)
+      .WillRepeatedly([](dcsctp::CongestionControlProbe probe) {
+        EXPECT_GT(probe.target_bitrate_bps, 0u);
+        EXPECT_GT(probe.min_packet_count, 0);
+        EXPECT_GT(probe.min_bytes, 0u);
+        EXPECT_GT(probe.min_packet_interval, TimeDelta::Zero());
+      });
+  EXPECT_CALL(*peer.socket_, Connect).WillOnce([&peer, &state] {
+    state = dcsctp::SocketState::kConnected;
+    static_cast<dcsctp::DcSctpSocketCallbacks*>(peer.sctp_transport_.get())
+        ->OnConnected();
+  });
+  peer.sctp_transport_->Start(
+      {.local_port = 5000, .remote_port = 5000, .max_message_size = 32 * 1024});
+}
+
+TEST(DcSctpTransportTest, ResetsCongestionControlOnIceRouteChange) {
+  test::RunLoop main_thread;
+  Peer peer(true);
+  peer.fake_dtls_transport_.SetWritable(true);
+  dcsctp::SocketState state = dcsctp::SocketState::kClosed;
+  ON_CALL(*peer.socket_, state).WillByDefault(ReturnPointee(&state));
+  EXPECT_CALL(*peer.socket_, Connect).WillOnce([&peer, &state] {
+    state = dcsctp::SocketState::kConnected;
+    static_cast<dcsctp::DcSctpSocketCallbacks*>(peer.sctp_transport_.get())
+        ->OnConnected();
+  });
+  peer.sctp_transport_->Start(
+      {.local_port = 5000, .remote_port = 5000, .max_message_size = 32 * 1024});
+
+  NetworkRoute first_route{
+      .connected = true,
+      .local = RouteEndpoint::CreateWithNetworkId(1),
+      .remote = RouteEndpoint::CreateWithNetworkId(2),
+      .packet_overhead = 28,
+  };
+  EXPECT_CALL(*peer.socket_, ResetCongestionControlOnRouteChange).Times(0);
+  peer.fake_dtls_transport_.fake_ice_transport()->SetNetworkRoute(first_route);
+  main_thread.Flush();
+  peer.fake_dtls_transport_.fake_ice_transport()->SetNetworkRoute(first_route);
+  main_thread.Flush();
+  testing::Mock::VerifyAndClearExpectations(peer.socket_);
+
+  EXPECT_CALL(*peer.socket_, ResetCongestionControlOnRouteChange).Times(1);
+  EXPECT_CALL(*peer.socket_, SetCongestionControlPacingRate(300'000))
+      .Times(testing::AtLeast(1));
+  NetworkRoute second_route = first_route;
+  second_route.local = RouteEndpoint::CreateWithNetworkId(3);
+  peer.fake_dtls_transport_.fake_ice_transport()->SetNetworkRoute(second_route);
+  main_thread.Flush();
 }
 
 // Tests that the close sequence invoked from one end results in the stream to
@@ -363,7 +436,13 @@ TEST(DcSctpTransportTest, BuffersPacketReceivedBeforeSnapConnect) {
           socket_state = dcsctp::SocketState::kConnected;
           return true;
         });
-    EXPECT_CALL(*peer_a.socket_, ReceivePacket(ElementsAreArray(kEarlyPacket)));
+    EXPECT_CALL(
+        *peer_a.socket_,
+        ReceivePacket(ElementsAreArray(kEarlyPacket),
+                      AllOf(Field(&dcsctp::PacketReceiveMetadata::arrival_time,
+                                  Timestamp::Millis(900)),
+                            Field(&dcsctp::PacketReceiveMetadata::ecn,
+                                  dcsctp::EcnMarking::kCe))));
   }
 
   // Not writable yet: the socket is created but stays closed (not connected).
@@ -374,9 +453,31 @@ TEST(DcSctpTransportTest, BuffersPacketReceivedBeforeSnapConnect) {
                                  .remote_init = kRemoteInit});
 
   // Arrives before connect: must be buffered.
-  peer_a.fake_dtls_transport_.InjectDecryptedPacket(kEarlyPacket);
+  peer_a.fake_dtls_transport_.InjectDecryptedPacket(
+      kEarlyPacket, Timestamp::Millis(900), EcnMarking::kCe);
 
   // Becoming writable connects the socket and replays the buffered packet.
   peer_a.fake_dtls_transport_.SetWritable(true);
+}
+
+TEST(DcSctpTransportTest, PassesPacketReceiveMetadataToDcSctp) {
+  test::RunLoop main_thread;
+  Peer peer_a;
+  peer_a.fake_dtls_transport_.SetWritable(true);
+  peer_a.sctp_transport_->Start({.local_port = 5000,
+                                 .remote_port = 5000,
+                                 .max_message_size = 256 * 1024});
+
+  const std::vector<uint8_t> packet = {1, 2, 3, 4};
+  EXPECT_CALL(
+      *peer_a.socket_,
+      ReceivePacket(ElementsAreArray(packet),
+                    AllOf(Field(&dcsctp::PacketReceiveMetadata::arrival_time,
+                                Timestamp::Millis(950)),
+                          Field(&dcsctp::PacketReceiveMetadata::ecn,
+                                dcsctp::EcnMarking::kEct1))));
+
+  peer_a.fake_dtls_transport_.InjectDecryptedPacket(
+      packet, Timestamp::Millis(950), EcnMarking::kEct1);
 }
 }  // namespace webrtc

@@ -29,6 +29,8 @@
 #include "api/sctp_transport_interface.h"
 #include "api/task_queue/task_queue_base.h"
 #include "api/transport/data_channel_transport_interface.h"
+#include "media/sctp/dcsctp_congestion_controller.h"
+#include "media/sctp/dcsctp_transport_feedback_adapter.h"
 #include "media/sctp/sctp_transport_internal.h"
 #include "net/dcsctp/public/dcsctp_message.h"
 #include "net/dcsctp/public/dcsctp_options.h"
@@ -44,6 +46,7 @@
 #include "rtc_base/copy_on_write_buffer.h"
 #include "rtc_base/network/received_packet.h"
 #include "rtc_base/random.h"
+#include "rtc_base/task_utils/repeating_task.h"
 #include "rtc_base/thread.h"
 #include "rtc_base/thread_annotations.h"
 
@@ -96,6 +99,10 @@ class DcSctpTransport : public SctpTransportInternal,
   void OnTotalBufferedAmountLow() override;
   void OnBufferedAmountLow(dcsctp::StreamID stream_id) override;
   void OnMessageReceived(dcsctp::DcSctpMessage message) override;
+  void OnCongestionControlFeedback(
+      dcsctp::CongestionControlFeedback feedback) override;
+  void OnCongestionControlPacketSent(
+      dcsctp::CongestionControlPacketSent packet) override;
   void OnError(dcsctp::ErrorKind error, absl::string_view message) override;
   void OnAborted(dcsctp::ErrorKind error, absl::string_view message) override;
   void OnConnected() override;
@@ -112,11 +119,19 @@ class DcSctpTransport : public SctpTransportInternal,
   void ConnectTransportSignals();
   void DisconnectTransportSignals();
   void OnTransportWritableState(PacketTransportInternal* transport);
+  void OnTransportSentPacket(PacketTransportInternal* transport,
+                             const SentPacketInfo& packet);
+  void OnNetworkRouteChanged(std::optional<NetworkRoute> route);
+  void ProcessCongestionControlPacketSent(
+      dcsctp::CongestionControlPacketSent packet);
   void OnTransportReadPacket(PacketTransportInternal* transport,
                              const ReceivedIpPacket& packet);
   void OnDtlsTransportState(DtlsTransportInternal* transport,
                             DtlsTransportState);
   void MaybeConnectSocket();
+  void ApplyCongestionControlUpdate();
+  std::unique_ptr<DcSctpCongestionController> CreateCongestionController();
+  void ResetCongestionControlForRouteChange();
 
   Thread* const network_thread_;
   DtlsTransportInternal* const transport_;
@@ -126,6 +141,13 @@ class DcSctpTransport : public SctpTransportInternal,
   const std::unique_ptr<dcsctp::DcSctpSocketFactory> socket_factory_;
   dcsctp::TaskQueueTimeoutFactory task_queue_timeout_factory_;
   std::unique_ptr<dcsctp::DcSctpSocketInterface> socket_;
+  DcSctpTransportFeedbackAdapter feedback_adapter_;
+  flat_map<uint32_t, size_t> lower_layer_packet_sizes_;
+  flat_map<uint32_t, dcsctp::CongestionControlPacketSent>
+      pending_congestion_control_packets_;
+  std::unique_ptr<DcSctpCongestionController> congestion_controller_;
+  RepeatingTaskHandle congestion_controller_process_task_;
+  std::optional<NetworkRoute> current_network_route_;
   const std::string debug_name_;
   CopyOnWriteBuffer receive_buffer_;
 
@@ -167,7 +189,11 @@ class DcSctpTransport : public SctpTransportInternal,
   // the answer. Buffering (a limited amount of) them avoids a resend after
   // timeout.
   static constexpr size_t kMaxEarlyReceivedPackets = 32;
-  std::vector<webrtc::Buffer> early_received_packets_
+  struct EarlyReceivedPacket {
+    webrtc::Buffer payload;
+    dcsctp::PacketReceiveMetadata metadata;
+  };
+  std::vector<EarlyReceivedPacket> early_received_packets_
       RTC_GUARDED_BY(network_thread_);
 };
 

@@ -82,16 +82,17 @@ TEST_F(TransmissionControlBlockTest, LogsAllCapabilitiesInToSring) {
   capabilities_.zero_checksum_method =
       ZeroChecksumAlternateErrorDetectionMethod::LowerLayerDtls();
   capabilities_.reconfig = true;
+  capabilities_.congestion_control_feedback = true;
 
   TransmissionControlBlock tcb(
       timer_manager_, "log: ", options_, capabilities_, callbacks_, send_queue_,
       kMyVerificationTag, kMyInitialTsn, kPeerVerificationTag, kPeerInitialTsn,
       kArwnd, kTieTag, sender_, on_connection_established.AsStdFunction());
 
-  EXPECT_EQ(
-      tcb.ToString(),
-      "verification_tag=000001c8, last_cumulative_ack=999, "
-      "capabilities=PR,IL,Reconfig,ZeroChecksum, max_in=1000 max_out=2000");
+  EXPECT_EQ(tcb.ToString(),
+            "verification_tag=000001c8, last_cumulative_ack=999, "
+            "capabilities=PR,IL,Reconfig,CCFB,ZeroChecksum, max_in=1000 "
+            "max_out=2000");
 }
 
 TEST_F(TransmissionControlBlockTest, IsInitiallyHandoverReady) {
@@ -104,6 +105,51 @@ TEST_F(TransmissionControlBlockTest, IsInitiallyHandoverReady) {
       kArwnd, kTieTag, sender_, on_connection_established.AsStdFunction());
 
   EXPECT_TRUE(tcb.GetHandoverReadiness().IsReady());
+}
+
+TEST_F(TransmissionControlBlockTest, PendingCcFeedbackBlocksHandover) {
+  EXPECT_CALL(send_queue_, EnableMessageInterleaving);
+  EXPECT_CALL(send_queue_, HasStreamsReadyToBeReset).WillOnce(Return(false));
+  capabilities_.congestion_control_feedback = true;
+
+  TransmissionControlBlock tcb(
+      timer_manager_, "log: ", options_, capabilities_, callbacks_, send_queue_,
+      kMyVerificationTag, kMyInitialTsn, kPeerVerificationTag, kPeerInitialTsn,
+      kArwnd, kTieTag, sender_, on_connection_established.AsStdFunction());
+  tcb.ObserveCcPacket(CcPacketSequenceNumber(1), webrtc::Timestamp::Zero(),
+                      EcnMarking::kNotEct);
+
+  EXPECT_TRUE(tcb.GetHandoverReadiness().Contains(
+      HandoverUnreadinessReason::kCcFeedbackPending));
+}
+
+TEST_F(TransmissionControlBlockTest, PendingCcProbeBlocksHandover) {
+  EXPECT_CALL(send_queue_, EnableMessageInterleaving);
+  EXPECT_CALL(send_queue_, HasStreamsReadyToBeReset).WillOnce(Return(false));
+  EXPECT_CALL(callbacks_, SendPacketWithStatus)
+      .WillOnce(Return(SendPacketStatus::kSuccess));
+  EXPECT_CALL(callbacks_, Now)
+      .Times(2)
+      .WillRepeatedly(Return(webrtc::Timestamp::Zero()));
+  EXPECT_CALL(send_queue_, Produce).WillOnce(Return(std::nullopt));
+  EXPECT_CALL(on_send_fn_, Call);
+  EXPECT_CALL(callbacks_, OnCongestionControlPacketSent);
+  capabilities_.congestion_control_feedback = true;
+
+  TransmissionControlBlock tcb(
+      timer_manager_, "log: ", options_, capabilities_, callbacks_, send_queue_,
+      kMyVerificationTag, kMyInitialTsn, kPeerVerificationTag, kPeerInitialTsn,
+      kArwnd, kTieTag, sender_, on_connection_established.AsStdFunction());
+  tcb.SendCongestionControlProbe(CongestionControlProbe{
+      .target_bitrate_bps = 1'000'000,
+      .cluster_id = 1,
+      .min_packet_count = 2,
+      .min_bytes = 600,
+      .min_packet_interval = webrtc::TimeDelta::Millis(2),
+  });
+
+  EXPECT_TRUE(tcb.GetHandoverReadiness().Contains(
+      HandoverUnreadinessReason::kCcProbePending));
 }
 }  // namespace
 }  // namespace dcsctp

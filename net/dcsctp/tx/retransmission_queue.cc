@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -57,10 +58,12 @@ RetransmissionQueue::RetransmissionQueue(
     Timer& t3_rtx,
     const DcSctpOptions& options,
     bool supports_partial_reliability,
-    bool use_message_interleaving)
+    bool use_message_interleaving,
+    bool use_googcc)
     : callbacks_(*callbacks),
       options_(options),
       partial_reliability_(supports_partial_reliability),
+      use_googcc_(use_googcc),
       log_prefix_(log_prefix),
       data_chunk_header_size_(use_message_interleaving
                                   ? IDataChunk::kHeaderSize
@@ -111,6 +114,9 @@ void RetransmissionQueue::MaybeExitFastRecovery(
 void RetransmissionQueue::HandleIncreasedCumulativeTsnAck(
     size_t unacked_packet_bytes,
     size_t total_bytes_acked) {
+  if (use_googcc_) {
+    return;
+  }
   // Allow some margin for classifying as fully utilized, due to e.g. that too
   // small packets (less than kMinimumFragmentedPayload) are not sent +
   // overhead.
@@ -164,6 +170,9 @@ void RetransmissionQueue::HandleIncreasedCumulativeTsnAck(
 
 void RetransmissionQueue::HandlePacketLoss(
     UnwrappedTSN /* highest_tsn_acked */) {
+  if (use_googcc_) {
+    return;
+  }
   if (!is_in_fast_recovery()) {
     // https://tools.ietf.org/html/rfc4960#section-7.2.4
     // "If not in Fast Recovery, adjust the ssthresh and cwnd of the
@@ -362,10 +371,12 @@ void RetransmissionQueue::HandleT3RtxTimerExpiry() {
   // https://tools.ietf.org/html/rfc4960#section-6.3.3
   // "For the destination address for which the timer expires, adjust
   // its ssthresh with rules defined in Section 7.2.3 and set the cwnd <- MTU."
-  ssthresh_ = std::max(cwnd_ / 2, 4 * options_.mtu);
-  cwnd_ = 1 * options_.mtu;
-  // Errata: https://datatracker.ietf.org/doc/html/rfc8540#section-3.11
-  partial_bytes_acked_ = 0;
+  if (!use_googcc_) {
+    ssthresh_ = std::max(cwnd_ / 2, 4 * options_.mtu);
+    cwnd_ = 1 * options_.mtu;
+    // Errata: https://datatracker.ietf.org/doc/html/rfc8540#section-3.11
+    partial_bytes_acked_ = 0;
+  }
 
   // https://tools.ietf.org/html/rfc4960#section-6.3.3
   // "For the destination address for which the timer expires, set RTO
@@ -401,15 +412,24 @@ void RetransmissionQueue::HandleT3RtxTimerExpiry() {
 }
 
 std::vector<std::pair<TSN, Data>>
-RetransmissionQueue::GetChunksForFastRetransmit(size_t bytes_in_packet) {
+RetransmissionQueue::GetChunksForFastRetransmit(size_t bytes_in_packet,
+                                                bool is_probe) {
   RTC_DCHECK(outstanding_data_.has_data_to_be_fast_retransmitted());
   RTC_DCHECK(IsDivisibleBy4(bytes_in_packet));
   std::vector<std::pair<TSN, Data>> to_be_sent;
   size_t old_unacked_packet_bytes = unacked_packet_bytes();
 
+  if (use_googcc_ && !is_probe) {
+    bytes_in_packet = std::min(bytes_in_packet, googcc_send_allowance_);
+  }
+  if (bytes_in_packet <= data_chunk_header_size_) {
+    return to_be_sent;
+  }
   to_be_sent =
       outstanding_data_.GetChunksToBeFastRetransmitted(bytes_in_packet);
-  RTC_DCHECK(!to_be_sent.empty());
+  if (to_be_sent.empty()) {
+    return to_be_sent;
+  }
 
   // https://tools.ietf.org/html/rfc4960#section-7.2.4
   // "4)  Restart the T3-rtx timer only if ... the endpoint is retransmitting
@@ -452,9 +472,37 @@ RetransmissionQueue::GetChunksForFastRetransmit(size_t bytes_in_packet) {
   return to_be_sent;
 }
 
+std::vector<std::pair<TSN, Data>>
+RetransmissionQueue::GetChunksForRtoRetransmit(size_t bytes_in_packet) {
+  RTC_DCHECK(IsDivisibleBy4(bytes_in_packet));
+  std::vector<std::pair<TSN, Data>> chunks;
+  if (outstanding_data_.has_data_to_be_fast_retransmitted()) {
+    chunks = outstanding_data_.GetChunksToBeFastRetransmitted(bytes_in_packet);
+    size_t fast_bytes = absl::c_accumulate(
+        chunks, size_t{0}, [&](size_t result, const auto& chunk) {
+          return result + GetSerializedChunkSize(chunk.second);
+        });
+    bytes_in_packet -= fast_bytes;
+  }
+  std::vector<std::pair<TSN, Data>> normal =
+      outstanding_data_.GetChunksToBeRetransmitted(bytes_in_packet);
+  chunks.insert(chunks.end(), std::make_move_iterator(normal.begin()),
+                std::make_move_iterator(normal.end()));
+  size_t bytes_retransmitted = absl::c_accumulate(
+      chunks, size_t{0}, [&](size_t result, const auto& chunk) {
+        return result + GetSerializedChunkSize(chunk.second);
+      });
+  if (!chunks.empty()) {
+    ++rtx_packets_count_;
+    rtx_bytes_count_ += bytes_retransmitted;
+  }
+  return chunks;
+}
+
 std::vector<std::pair<TSN, Data>> RetransmissionQueue::GetChunksToSend(
     Timestamp now,
-    size_t bytes_remaining_in_packet) {
+    size_t bytes_remaining_in_packet,
+    bool is_probe) {
   // Chunks are always padded to even divisible by four.
   RTC_DCHECK(IsDivisibleBy4(bytes_remaining_in_packet));
 
@@ -464,7 +512,10 @@ std::vector<std::pair<TSN, Data>> RetransmissionQueue::GetChunksToSend(
 
   // Calculate the bandwidth budget (how many bytes that is allowed to be sent).
   size_t max_packet_bytes_allowed_by_cwnd =
-      old_unacked_packet_bytes >= cwnd_ ? 0 : cwnd_ - old_unacked_packet_bytes;
+      use_googcc_
+          ? is_probe ? bytes_remaining_in_packet : googcc_send_allowance_
+      : old_unacked_packet_bytes >= cwnd_ ? 0
+                                          : cwnd_ - old_unacked_packet_bytes;
   size_t max_packet_bytes_allowed_by_rwnd =
       RoundUpTo4(rwnd() + data_chunk_header_size_);
 

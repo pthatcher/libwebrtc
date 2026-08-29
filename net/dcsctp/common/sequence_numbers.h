@@ -145,6 +145,10 @@ class UnwrappedSequenceNumber {
 // Unwrapped Transmission Sequence Numbers (TSN)
 using UnwrappedTSN = UnwrappedSequenceNumber<TSN>;
 
+// Unwrapped congestion-control packet sequence numbers.
+using UnwrappedCcPacketSequenceNumber =
+    UnwrappedSequenceNumber<CcPacketSequenceNumber>;
+
 // Unwrapped Stream Sequence Numbers (SSN)
 using UnwrappedSSN = UnwrappedSequenceNumber<SSN>;
 

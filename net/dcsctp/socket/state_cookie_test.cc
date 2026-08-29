@@ -29,6 +29,7 @@ TEST(StateCookieTest, SerializeAndDeserialize) {
       .partial_reliability = true,
       .message_interleaving = false,
       .reconfig = true,
+      .congestion_control_feedback = true,
       .zero_checksum_method = ZeroChecksumAlternateErrorDetectionMethod(1),
       .negotiated_maximum_incoming_streams = 123,
       .negotiated_maximum_outgoing_streams = 234};
@@ -49,6 +50,7 @@ TEST(StateCookieTest, SerializeAndDeserialize) {
   EXPECT_TRUE(deserialized.peer_capabilities().partial_reliability);
   EXPECT_FALSE(deserialized.peer_capabilities().message_interleaving);
   EXPECT_TRUE(deserialized.peer_capabilities().reconfig);
+  EXPECT_TRUE(deserialized.peer_capabilities().congestion_control_feedback);
   EXPECT_EQ(deserialized.peer_capabilities().zero_checksum_method,
             ZeroChecksumAlternateErrorDetectionMethod(1));
   EXPECT_EQ(

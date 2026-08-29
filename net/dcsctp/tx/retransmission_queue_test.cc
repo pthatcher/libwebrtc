@@ -107,11 +107,12 @@ class RetransmissionQueueTest : public testing::Test {
   }
 
   RetransmissionQueue CreateQueue(bool supports_partial_reliability = true,
-                                  bool use_message_interleaving = false) {
+                                  bool use_message_interleaving = false,
+                                  bool use_googcc = false) {
     return RetransmissionQueue(
         "", &callbacks_, TSN(10), kArwnd, producer_, on_rtt_.AsStdFunction(),
         on_clear_retransmission_counter_.AsStdFunction(), *timer_, options_,
-        supports_partial_reliability, use_message_interleaving);
+        supports_partial_reliability, use_message_interleaving, use_googcc);
   }
 
   std::unique_ptr<RetransmissionQueue> CreateQueueByHandover(
@@ -340,6 +341,32 @@ TEST_F(RetransmissionQueueTest, ResendPacketsWhenNackedThreeTimes) {
                           Pair(TSN(18), State::kAcked),     //
                           Pair(TSN(19), State::kAcked),     //
                           Pair(TSN(20), State::kAcked)));
+}
+
+TEST_F(RetransmissionQueueTest, RtoDrainsPendingFastRetransmissionFirst) {
+  RetransmissionQueue queue = CreateQueue();
+  EXPECT_CALL(producer_, Produce)
+      .WillOnce(CreateChunk(OutgoingMessageId(0)))
+      .WillOnce(CreateChunk(OutgoingMessageId(1)))
+      .WillOnce(CreateChunk(OutgoingMessageId(2)))
+      .WillOnce(CreateChunk(OutgoingMessageId(3)))
+      .WillRepeatedly([](Timestamp, size_t) { return std::nullopt; });
+  EXPECT_THAT(GetSentPacketTSNs(queue),
+              testing::ElementsAre(TSN(10), TSN(11), TSN(12), TSN(13)));
+  queue.HandleSack(
+      now_, SackChunk(TSN(9), kArwnd, {SackChunk::GapAckBlock(2, 2)}, {}));
+  queue.HandleSack(
+      now_, SackChunk(TSN(9), kArwnd, {SackChunk::GapAckBlock(2, 3)}, {}));
+  queue.HandleSack(
+      now_, SackChunk(TSN(9), kArwnd, {SackChunk::GapAckBlock(2, 4)}, {}));
+  ASSERT_TRUE(queue.has_data_to_be_fast_retransmitted());
+
+  queue.HandleT3RtxTimerExpiry();
+  std::vector<std::pair<TSN, Data>> retransmissions =
+      queue.GetChunksForRtoRetransmit(1000);
+
+  EXPECT_THAT(retransmissions, ElementsAre(Pair(TSN(10), _)));
+  EXPECT_FALSE(queue.has_data_to_be_fast_retransmitted());
 }
 
 TEST_F(RetransmissionQueueTest, RestartsT3RtxOnRetransmitFirstOutstandingTSN) {
@@ -672,6 +699,46 @@ TEST_F(RetransmissionQueueTest, RetransmitsWhenSendBufferIsFullT3Expiry) {
   EXPECT_EQ(queue.unacked_packet_bytes(),
             payload.size() + DataChunk::kHeaderSize);
   EXPECT_EQ(queue.unacked_items(), 1u);
+}
+
+TEST_F(RetransmissionQueueTest, GoogCcModeIgnoresLegacyCwnd) {
+  RetransmissionQueue queue = CreateQueue(
+      /*supports_partial_reliability=*/true,
+      /*use_message_interleaving=*/false,
+      /*use_googcc=*/true);
+  queue.set_cwnd(1);
+  std::vector<uint8_t> payload(1000);
+  EXPECT_CALL(producer_, Produce)
+      .WillOnce([this, payload](Timestamp, size_t) {
+        return SendQueue::DataToSend(OutgoingMessageId(0),
+                                     gen_.Ordered(payload, "BE"));
+      })
+      .WillRepeatedly([](Timestamp, size_t) { return std::nullopt; });
+
+  EXPECT_THAT(queue.GetChunksToSend(now_, 1500), ElementsAre(Pair(TSN(10), _)));
+  queue.HandleT3RtxTimerExpiry();
+
+  EXPECT_EQ(queue.cwnd(), 1u);
+  EXPECT_THAT(queue.GetChunksToSend(now_, 1500), ElementsAre(Pair(TSN(10), _)));
+}
+
+TEST_F(RetransmissionQueueTest, GoogCcModeUsesExternalInflightLimit) {
+  RetransmissionQueue queue = CreateQueue(
+      /*supports_partial_reliability=*/true,
+      /*use_message_interleaving=*/false,
+      /*use_googcc=*/true);
+  queue.set_googcc_send_allowance(500);
+  std::vector<uint8_t> payload(400);
+  EXPECT_CALL(producer_, Produce)
+      .WillOnce([this, payload](Timestamp, size_t) {
+        return SendQueue::DataToSend(OutgoingMessageId(0),
+                                     gen_.Ordered(payload, "BE"));
+      })
+      .WillRepeatedly([](Timestamp, size_t) { return std::nullopt; });
+
+  EXPECT_THAT(queue.GetChunksToSend(now_, 1500), ElementsAre(Pair(TSN(10), _)));
+  queue.ConsumeGoogccSendAllowance(416);
+  EXPECT_THAT(queue.GetChunksToSend(now_, 1500), IsEmpty());
 }
 
 TEST_F(RetransmissionQueueTest, ProducesValidForwardTsn) {

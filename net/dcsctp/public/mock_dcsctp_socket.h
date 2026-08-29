@@ -28,6 +28,11 @@ namespace dcsctp {
 class MockDcSctpSocket : public DcSctpSocketInterface {
  public:
   MOCK_METHOD(void, ReceivePacket, (std::span<const uint8_t> data), (override));
+  MOCK_METHOD(void,
+              ReceivePacket,
+              (std::span<const uint8_t> data,
+               const PacketReceiveMetadata& metadata),
+              (override));
 
   MOCK_METHOD(size_t, MessagesReady, (), (const, override));
   MOCK_METHOD(std::optional<DcSctpMessage>, GetNextMessage, (), (override));
@@ -54,6 +59,19 @@ class MockDcSctpSocket : public DcSctpSocketInterface {
   MOCK_METHOD(const DcSctpOptions&, options, (), (const, override));
 
   MOCK_METHOD(void, SetMaxMessageSize, (size_t max_message_size), (override));
+  MOCK_METHOD(void,
+              SetCongestionControlPacingRate,
+              (uint64_t bits_per_second),
+              (override));
+  MOCK_METHOD(void,
+              SetCongestionControlSendAllowance,
+              (size_t bytes),
+              (override));
+  MOCK_METHOD(void,
+              SendCongestionControlProbe,
+              (CongestionControlProbe probe),
+              (override));
+  MOCK_METHOD(void, ResetCongestionControlOnRouteChange, (), (override));
 
   MOCK_METHOD(void,
               SetStreamPriority,
@@ -82,6 +100,7 @@ class MockDcSctpSocket : public DcSctpSocketInterface {
               (override));
 
   MOCK_METHOD(size_t, buffered_amount, (StreamID stream_id), (const, override));
+  MOCK_METHOD(size_t, total_buffered_amount, (), (const, override));
 
   MOCK_METHOD(size_t,
               buffered_amount_low_threshold,

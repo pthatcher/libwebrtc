@@ -44,7 +44,7 @@ std::vector<uint8_t> StateCookie::Serialize() {
   buffer.Store8<36>(peer_capabilities_.partial_reliability);
   buffer.Store8<37>(peer_capabilities_.message_interleaving);
   buffer.Store8<38>(peer_capabilities_.reconfig);
-  buffer.Store8<39>(0);  // padding
+  buffer.Store8<39>(peer_capabilities_.congestion_control_feedback);
   buffer.Store32<40>(peer_capabilities_.zero_checksum_method.value());
   buffer.Store16<44>(peer_capabilities_.negotiated_maximum_incoming_streams);
   buffer.Store16<46>(peer_capabilities_.negotiated_maximum_outgoing_streams);
@@ -85,6 +85,7 @@ std::optional<StateCookie> StateCookie::Deserialize(
   peer_capabilities.partial_reliability = buffer.Load8<36>() != 0;
   peer_capabilities.message_interleaving = buffer.Load8<37>() != 0;
   peer_capabilities.reconfig = buffer.Load8<38>() != 0;
+  peer_capabilities.congestion_control_feedback = buffer.Load8<39>() != 0;
   peer_capabilities.zero_checksum_method =
       ZeroChecksumAlternateErrorDetectionMethod(buffer.Load32<40>());
   peer_capabilities.negotiated_maximum_incoming_streams = buffer.Load16<44>();

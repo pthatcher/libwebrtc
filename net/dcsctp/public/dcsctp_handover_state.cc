@@ -43,6 +43,10 @@ constexpr absl::string_view HandoverUnreadinessReasonToString(
       return "PENDING_STREAM_RESET";
     case HandoverUnreadinessReason::kPendingStreamResetRequest:
       return "PENDING_STREAM_RESET_REQUEST";
+    case HandoverUnreadinessReason::kCcFeedbackPending:
+      return "CC_FEEDBACK_PENDING";
+    case HandoverUnreadinessReason::kCcProbePending:
+      return "CC_PROBE_PENDING";
   }
 }
 }  // namespace

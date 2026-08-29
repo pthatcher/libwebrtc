@@ -210,6 +210,28 @@ TEST_F(OutstandingDataTest, NacksThreeTimesResultsInRetransmission) {
   EXPECT_THAT(buf_.GetChunksToBeRetransmitted(1000), IsEmpty());
 }
 
+TEST_F(OutstandingDataTest, AckCancelsPendingFastRetransmission) {
+  buf_.Insert(kMessageId, gen_.Ordered({1}, "B"), kNow);
+  buf_.Insert(kMessageId, gen_.Ordered({1}, ""), kNow);
+  buf_.Insert(kMessageId, gen_.Ordered({1}, ""), kNow);
+  buf_.Insert(kMessageId, gen_.Ordered({1}, "E"), kNow);
+  SackChunk::GapAckBlock first[] = {SackChunk::GapAckBlock(2, 2)};
+  EXPECT_FALSE(
+      buf_.HandleSack(unwrapper_.Unwrap(TSN(9)), first, false).has_packet_loss);
+  SackChunk::GapAckBlock second[] = {SackChunk::GapAckBlock(2, 3)};
+  EXPECT_FALSE(buf_.HandleSack(unwrapper_.Unwrap(TSN(9)), second, false)
+                   .has_packet_loss);
+  SackChunk::GapAckBlock third[] = {SackChunk::GapAckBlock(2, 4)};
+  EXPECT_TRUE(
+      buf_.HandleSack(unwrapper_.Unwrap(TSN(9)), third, false).has_packet_loss);
+  ASSERT_TRUE(buf_.has_data_to_be_fast_retransmitted());
+
+  buf_.HandleSack(unwrapper_.Unwrap(TSN(10)), {}, false);
+
+  EXPECT_FALSE(buf_.has_data_to_be_fast_retransmitted());
+  EXPECT_FALSE(buf_.has_data_to_be_retransmitted());
+}
+
 TEST_F(OutstandingDataTest, NacksThreeTimesResultsInAbandoning) {
   static constexpr MaxRetransmits kMaxRetransmissions(0);
   buf_.Insert(kMessageId, gen_.Ordered({1}, "B"), kNow, kMaxRetransmissions);

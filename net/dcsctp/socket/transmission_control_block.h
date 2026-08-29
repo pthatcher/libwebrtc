@@ -11,6 +11,7 @@
 #define NET_DCSCTP_SOCKET_TRANSMISSION_CONTROL_BLOCK_H_
 
 #include <cstddef>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -26,6 +27,7 @@
 #include "net/dcsctp/public/dcsctp_handover_state.h"
 #include "net/dcsctp/public/dcsctp_options.h"
 #include "net/dcsctp/public/dcsctp_socket.h"
+#include "net/dcsctp/rx/cc_feedback_tracker.h"
 #include "net/dcsctp/rx/data_tracker.h"
 #include "net/dcsctp/rx/reassembly_queue.h"
 #include "net/dcsctp/socket/capabilities.h"
@@ -109,6 +111,21 @@ class TransmissionControlBlock : public Context {
   // Sends a SACK, if there is a need to.
   void MaybeSendSack();
 
+  void ObserveCcPacket(CcPacketSequenceNumber sequence_number,
+                       webrtc::Timestamp arrival_time,
+                       EcnMarking ecn);
+
+  void SetCongestionControlPacingRate(uint64_t bits_per_second);
+  void SetCongestionControlSendAllowance(size_t bytes) {
+    bool increased = retransmission_queue_.set_googcc_send_allowance(bytes);
+    if (increased && !pacing_timer_->is_running()) {
+      pacing_timer_->set_duration(webrtc::TimeDelta::Millis(1));
+      pacing_timer_->Start();
+    }
+  }
+  void SendCongestionControlProbe(CongestionControlProbe probe);
+  void ResetCongestionControlOnRouteChange();
+
   // Sends a FORWARD-TSN, if it is needed and allowed (rate-limited).
   void MaybeSendForwardTsn(SctpPacket::Builder& builder, webrtc::Timestamp now);
 
@@ -156,6 +173,19 @@ class TransmissionControlBlock : public Context {
   webrtc::TimeDelta OnRtxTimerExpiry();
   // Will be called when the delayed ack timer expires.
   webrtc::TimeDelta OnDelayedAckTimerExpiry();
+  // Will be called when receiver-timestamp feedback should be sent.
+  webrtc::TimeDelta OnCcFeedbackTimerExpiry();
+  webrtc::TimeDelta OnPacingTimerExpiry();
+
+  size_t BytesAvailableForData(const SctpPacket::Builder& builder) const;
+  void IncrementCcPacketSequenceNumber();
+  bool WaitForPacing(SctpPacket::Builder& builder, webrtc::Timestamp now);
+  void OnPacedPacketSent(size_t packet_size, webrtc::Timestamp now);
+  void MaybeSendRtoRetransmission(webrtc::Timestamp now);
+  void SendNextProbePacket();
+  void ReportCcPacketSent(size_t packet_size,
+                          const CongestionControlProbe* probe = nullptr,
+                          int32_t probe_bytes_sent = 0);
 
   const absl::string_view log_prefix_;
   const DcSctpOptions options_;
@@ -167,6 +197,8 @@ class TransmissionControlBlock : public Context {
   const std::unique_ptr<Timer> t3_rtx_;
   // Delayed ack timer, which triggers when acks should be sent (when delayed).
   const std::unique_ptr<Timer> delayed_ack_timer_;
+  const std::unique_ptr<Timer> cc_feedback_timer_;
+  const std::unique_ptr<Timer> pacing_timer_;
   const VerificationTag my_verification_tag_;
   const TSN my_initial_tsn_;
   const VerificationTag peer_verification_tag_;
@@ -177,9 +209,21 @@ class TransmissionControlBlock : public Context {
   PacketSender& packet_sender_;
   // Rate limiting of FORWARD-TSN. Next can be sent at or after this timestamp.
   webrtc::Timestamp limit_forward_tsn_until_ = webrtc::Timestamp::Zero();
+  CcPacketSequenceNumber next_cc_packet_sequence_number_;
+  uint64_t congestion_control_pacing_rate_bps_ = 0;
+  webrtc::Timestamp next_paced_send_time_ = webrtc::Timestamp::MinusInfinity();
+  bool rto_retransmission_pending_ = false;
+  struct PendingProbe {
+    CongestionControlProbe config;
+    int32_t packets_sent = 0;
+    size_t bytes_sent = 0;
+    std::vector<TSN> redundant_tsns;
+  };
+  std::deque<PendingProbe> pending_probes_;
 
   RetransmissionTimeout rto_;
   RetransmissionErrorCounter tx_error_counter_;
+  CcFeedbackTracker cc_feedback_tracker_;
   DataTracker data_tracker_;
   ReassemblyQueue reassembly_queue_;
   RetransmissionQueue retransmission_queue_;

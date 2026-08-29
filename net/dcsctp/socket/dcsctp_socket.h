@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -67,6 +68,8 @@ class DcSctpSocket : public DcSctpSocketInterface {
 
   // Implementation of `DcSctpSocketInterface`.
   void ReceivePacket(std::span<const uint8_t> data) override;
+  void ReceivePacket(std::span<const uint8_t> data,
+                     const PacketReceiveMetadata& metadata) override;
   size_t MessagesReady() const override;
   std::optional<DcSctpMessage> GetNextMessage() override;
   void HandleTimeout(TimeoutID timeout_id) override;
@@ -89,9 +92,14 @@ class DcSctpSocket : public DcSctpSocketInterface {
   SocketState state() const override;
   const DcSctpOptions& options() const override { return options_; }
   void SetMaxMessageSize(size_t max_message_size) override;
+  void SetCongestionControlPacingRate(uint64_t bits_per_second) override;
+  void SetCongestionControlSendAllowance(size_t bytes) override;
+  void SendCongestionControlProbe(CongestionControlProbe probe) override;
+  void ResetCongestionControlOnRouteChange() override;
   void SetStreamPriority(StreamID stream_id, StreamPriority priority) override;
   StreamPriority GetStreamPriority(StreamID stream_id) const override;
   size_t buffered_amount(StreamID stream_id) const override;
+  size_t total_buffered_amount() const override;
   size_t buffered_amount_low_threshold(StreamID stream_id) const override;
   void SetBufferedAmountLowThreshold(StreamID stream_id, size_t bytes) override;
   std::optional<Metrics> GetMetrics() const override;
@@ -286,6 +294,9 @@ class DcSctpSocket : public DcSctpSocketInterface {
   State state_ = State::kClosed;
   // If the connection is established, contains a transmission control block.
   std::unique_ptr<TransmissionControlBlock> tcb_;
+  uint64_t congestion_control_pacing_rate_bps_ = 0;
+  size_t congestion_control_send_allowance_ =
+      std::numeric_limits<size_t>::max();
 };
 }  // namespace dcsctp
 

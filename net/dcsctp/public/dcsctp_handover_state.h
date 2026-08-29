@@ -62,6 +62,7 @@ struct DcSctpSocketHandoverState {
     bool partial_reliability = false;
     bool message_interleaving = false;
     bool reconfig = false;
+    bool congestion_control_feedback = false;
     bool zero_checksum = false;
     uint16_t negotiated_maximum_incoming_streams = 0;
     uint16_t negotiated_maximum_outgoing_streams = 0;
@@ -105,6 +106,7 @@ struct DcSctpSocketHandoverState {
     uint32_t rwnd = 0;
     uint32_t ssthresh = 0;
     uint32_t partial_bytes_acked = 0;
+    uint32_t next_cc_packet_sequence_number = 0;
     std::vector<OutgoingStream> streams;
     std::vector<StreamMessage> queued_messages;
     std::vector<OutstandingData> outstanding_data;
@@ -145,7 +147,9 @@ enum class HandoverUnreadinessReason : uint32_t {
   kRetransmissionQueueOutstandingData = 512,
   kRetransmissionQueueFastRecovery = 1024,
   kRetransmissionQueueNotEmpty = 2048,
-  kMax = kRetransmissionQueueNotEmpty,
+  kCcFeedbackPending = 4096,
+  kCcProbePending = 8192,
+  kMax = kCcProbePending,
 };
 
 // Return value of `DcSctpSocketInterface::GetHandoverReadiness`. Set of

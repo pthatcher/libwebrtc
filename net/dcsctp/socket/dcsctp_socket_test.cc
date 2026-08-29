@@ -26,6 +26,8 @@
 #include "net/dcsctp/common/internal_types.h"
 #include "net/dcsctp/common/math.h"
 #include "net/dcsctp/packet/chunk/abort_chunk.h"
+#include "net/dcsctp/packet/chunk/cc_feedback_chunk.h"
+#include "net/dcsctp/packet/chunk/cc_packet_identifier_chunk.h"
 #include "net/dcsctp/packet/chunk/chunk.h"
 #include "net/dcsctp/packet/chunk/cookie_ack_chunk.h"
 #include "net/dcsctp/packet/chunk/cookie_echo_chunk.h"
@@ -37,6 +39,7 @@
 #include "net/dcsctp/packet/chunk/heartbeat_request_chunk.h"
 #include "net/dcsctp/packet/chunk/init_ack_chunk.h"
 #include "net/dcsctp/packet/chunk/init_chunk.h"
+#include "net/dcsctp/packet/chunk/padding_chunk.h"
 #include "net/dcsctp/packet/chunk/reconfig_chunk.h"
 #include "net/dcsctp/packet/chunk/sack_chunk.h"
 #include "net/dcsctp/packet/chunk/shutdown_ack_chunk.h"
@@ -2154,6 +2157,330 @@ TEST(DcSctpSocketTest, MessageInterleavingMetricsAreSet) {
     EXPECT_EQ(a.socket.GetMetrics()->uses_message_interleaving,
               a_enable && z_enable);
   }
+}
+
+TEST(DcSctpSocketTest, CongestionControlFeedbackMetricsAreSet) {
+  std::vector<std::pair<bool, bool>> combinations = {
+      {false, false}, {false, true}, {true, false}, {true, true}};
+  for (const auto& [a_enable, z_enable] : combinations) {
+    DcSctpOptions a_options = {.enable_congestion_control_feedback = a_enable};
+    DcSctpOptions z_options = {.enable_congestion_control_feedback = z_enable};
+
+    SocketUnderTest a("A", a_options);
+    SocketUnderTest z("Z", z_options);
+    ConnectSockets(a, z);
+
+    EXPECT_EQ(a.socket.GetMetrics()->uses_congestion_control_feedback,
+              a_enable && z_enable);
+    EXPECT_EQ(z.socket.GetMetrics()->uses_congestion_control_feedback,
+              a_enable && z_enable);
+  }
+}
+
+TEST(DcSctpSocketTest, SendsPacketIdentifiersAndArrivalFeedback) {
+  DcSctpOptions options = {.enable_congestion_control_feedback = true};
+  SocketUnderTest a("A", options);
+  SocketUnderTest z("Z", options);
+  ConnectSockets(a, z);
+
+  std::optional<CongestionControlPacketSent> sent_packet;
+  EXPECT_CALL(a.cb, OnCongestionControlPacketSent)
+      .WillOnce([&sent_packet](CongestionControlPacketSent packet) {
+        sent_packet = packet;
+      });
+  a.socket.Send(DcSctpMessage(StreamID(1), PPID(53), {1, 2}), kSendOptions);
+  std::vector<uint8_t> data_packet = a.cb.ConsumeSentPacket();
+  ASSERT_HAS_VALUE_AND_ASSIGN(SctpPacket parsed_data_packet,
+                              SctpPacket::Parse(data_packet, options));
+  ASSERT_THAT(parsed_data_packet.descriptors(), SizeIs(2));
+  EXPECT_EQ(parsed_data_packet.descriptors()[0].type,
+            CcPacketIdentifierChunk::kType);
+  EXPECT_EQ(parsed_data_packet.descriptors()[1].type, DataChunk::kType);
+  ASSERT_HAS_VALUE_AND_ASSIGN(
+      CcPacketIdentifierChunk identifier,
+      CcPacketIdentifierChunk::Parse(parsed_data_packet.descriptors()[0].data));
+  ASSERT_TRUE(sent_packet.has_value());
+  EXPECT_EQ(sent_packet->sequence_number, identifier.sequence_number());
+  EXPECT_EQ(sent_packet->send_time, Timestamp::Zero());
+  EXPECT_EQ(sent_packet->packet_size, data_packet.size());
+
+  z.socket.ReceivePacket(
+      data_packet, PacketReceiveMetadata{.arrival_time = Timestamp::Zero(),
+                                         .ecn = EcnMarking::kCe});
+  // The SCTP SACK is independent of congestion-control feedback.
+  EXPECT_THAT(z.cb.ConsumeSentPacket(),
+              HasChunks(ElementsAre(IsChunkType(SackChunk::kType))));
+
+  AdvanceTime(a, z, options.congestion_control_feedback_interval.ToTimeDelta());
+  std::vector<uint8_t> feedback_packet = z.cb.ConsumeSentPacket();
+  ASSERT_HAS_VALUE_AND_ASSIGN(SctpPacket parsed_feedback_packet,
+                              SctpPacket::Parse(feedback_packet, options));
+  ASSERT_THAT(parsed_feedback_packet.descriptors(), SizeIs(1));
+  ASSERT_HAS_VALUE_AND_ASSIGN(
+      CcFeedbackChunk feedback,
+      CcFeedbackChunk::Parse(parsed_feedback_packet.descriptors()[0].data));
+  EXPECT_EQ(feedback.base_sequence_number(), identifier.sequence_number());
+  ASSERT_THAT(feedback.packets(), SizeIs(1));
+  EXPECT_TRUE(feedback.packets()[0].received);
+  EXPECT_EQ(feedback.packets()[0].ecn, EcnMarking::kCe);
+  EXPECT_EQ(feedback.packets()[0].arrival_time_offset, 25u);
+
+  const uint32_t expected_base_sequence_number =
+      feedback.base_sequence_number();
+  const uint32_t expected_report_timestamp = feedback.report_timestamp();
+  EXPECT_CALL(a.cb, OnCongestionControlFeedback)
+      .WillOnce([expected_base_sequence_number,
+                 expected_report_timestamp](CongestionControlFeedback report) {
+        EXPECT_EQ(report.base_sequence_number, expected_base_sequence_number);
+        EXPECT_EQ(report.report_timestamp, expected_report_timestamp);
+        ASSERT_THAT(report.packets, SizeIs(1));
+        EXPECT_TRUE(report.packets[0].received);
+        EXPECT_EQ(report.packets[0].ecn, EcnMarking::kCe);
+        EXPECT_EQ(report.packets[0].arrival_time_offset, 25u);
+      });
+  a.socket.ReceivePacket(feedback_packet);
+}
+
+TEST(DcSctpSocketTest, DoesNotSendPacketIdentifiersUnlessNegotiated) {
+  SocketUnderTest a("A",
+                    DcSctpOptions{.enable_congestion_control_feedback = true});
+  SocketUnderTest z("Z");
+  ConnectSockets(a, z);
+
+  a.socket.Send(DcSctpMessage(StreamID(1), PPID(53), {1, 2}), kSendOptions);
+  EXPECT_THAT(a.cb.ConsumeSentPacket(),
+              HasChunks(ElementsAre(IsChunkType(DataChunk::kType))));
+}
+
+TEST(DcSctpSocketTest, DoesNotReportRejectedCongestionControlPacketAsSent) {
+  DcSctpOptions options = {.enable_congestion_control_feedback = true};
+  SocketUnderTest a("A", options);
+  SocketUnderTest z("Z", options);
+  ConnectSockets(a, z);
+
+  EXPECT_CALL(a.cb, SendPacketWithStatus)
+      .WillOnce(testing::Return(SendPacketStatus::kTemporaryFailure));
+  EXPECT_CALL(a.cb, OnCongestionControlPacketSent).Times(0);
+  a.socket.Send(DcSctpMessage(StreamID(1), PPID(53), {1, 2}), kSendOptions);
+}
+
+TEST(DcSctpSocketTest, PacesCongestionControlPackets) {
+  DcSctpOptions options = {.enable_congestion_control_feedback = true};
+  SocketUnderTest a("A", options);
+  SocketUnderTest z("Z", options);
+  ConnectSockets(a, z);
+  a.socket.SetCongestionControlPacingRate(80'000);
+
+  a.socket.Send(DcSctpMessage(StreamID(1), PPID(53),
+                              std::vector<uint8_t>(options.mtu * 2, 0x42)),
+                kSendOptions);
+  EXPECT_FALSE(a.cb.ConsumeSentPacket().empty());
+  EXPECT_TRUE(a.cb.ConsumeSentPacket().empty());
+
+  AdvanceTime(a, z, TimeDelta::Millis(200));
+  EXPECT_FALSE(a.cb.ConsumeSentPacket().empty());
+}
+
+TEST(DcSctpSocketTest, DebitsFullSerializedPacketFromGoogCcAllowance) {
+  DcSctpOptions options = {
+      .enable_congestion_control_feedback = true,
+      .congestion_control_mode = CongestionControlMode::kGoogCc};
+  SocketUnderTest a("A", options);
+  SocketUnderTest z("Z", options);
+  ConnectSockets(a, z);
+  a.socket.SetCongestionControlSendAllowance(145);
+
+  a.socket.Send(
+      DcSctpMessage(StreamID(1), PPID(53), std::vector<uint8_t>(100, 0x42)),
+      kSendOptions);
+  ASSERT_EQ(a.cb.ConsumeSentPacket().size(), 136u);
+  a.socket.Send(
+      DcSctpMessage(StreamID(1), PPID(53), std::vector<uint8_t>(100, 0x43)),
+      kSendOptions);
+  EXPECT_TRUE(a.cb.ConsumeSentPacket().empty());
+
+  a.socket.SetCongestionControlSendAllowance(136);
+  AdvanceTime(a, z, TimeDelta::Millis(1));
+  EXPECT_EQ(a.cb.ConsumeSentPacket().size(), 136u);
+}
+
+TEST(DcSctpSocketTest, RtoRetransmitsOnceWithZeroGoogCcAllowance) {
+  DcSctpOptions options = {
+      .enable_congestion_control_feedback = true,
+      .congestion_control_mode = CongestionControlMode::kGoogCc};
+  SocketUnderTest a("A", options);
+  SocketUnderTest z("Z", options);
+  ConnectSockets(a, z);
+  a.socket.SetCongestionControlPacingRate(80'000);
+  a.socket.SetCongestionControlSendAllowance(options.mtu);
+  a.socket.Send(
+      DcSctpMessage(StreamID(1), PPID(53), std::vector<uint8_t>(100, 0x42)),
+      kSendOptions);
+  a.cb.ConsumeSentPacket();
+  a.socket.SetCongestionControlSendAllowance(0);
+
+  AdvanceTime(a, z, options.rto_initial.ToTimeDelta());
+
+  EXPECT_FALSE(a.cb.ConsumeSentPacket().empty());
+  EXPECT_EQ(a.socket.GetMetrics()->rtx_packets_count, 1u);
+}
+
+TEST(DcSctpSocketTest, SendsTrackedPaddingProbeCluster) {
+  DcSctpOptions options = {.enable_congestion_control_feedback = true};
+  SocketUnderTest a("A", options);
+  SocketUnderTest z("Z", options);
+  ConnectSockets(a, z);
+
+  std::vector<CongestionControlPacketSent> sent_packets;
+  EXPECT_CALL(a.cb, OnCongestionControlPacketSent)
+      .Times(3)
+      .WillRepeatedly([&sent_packets](CongestionControlPacketSent packet) {
+        sent_packets.push_back(packet);
+      });
+  a.socket.SendCongestionControlProbe(CongestionControlProbe{
+      .target_bitrate_bps = 1'000'000,
+      .cluster_id = 7,
+      .min_packet_count = 3,
+      .min_bytes = 900,
+      .min_packet_interval = TimeDelta::Millis(2),
+  });
+
+  std::optional<uint32_t> first_sequence_number;
+  for (int packet_index = 0; packet_index < 3; ++packet_index) {
+    if (packet_index > 0) {
+      AdvanceTime(a, z, TimeDelta::Millis(3));
+    }
+    std::vector<uint8_t> probe_packet = a.cb.ConsumeSentPacket();
+    ASSERT_EQ(probe_packet.size(), 300u);
+    ASSERT_HAS_VALUE_AND_ASSIGN(SctpPacket parsed_probe_packet,
+                                SctpPacket::Parse(probe_packet, options));
+    EXPECT_THAT(parsed_probe_packet.descriptors(),
+                ElementsAre(IsChunkType(CcPacketIdentifierChunk::kType),
+                            IsChunkType(PaddingChunk::kType)));
+    ASSERT_HAS_VALUE_AND_ASSIGN(CcPacketIdentifierChunk identifier,
+                                CcPacketIdentifierChunk::Parse(
+                                    parsed_probe_packet.descriptors()[0].data));
+    if (!first_sequence_number.has_value()) {
+      first_sequence_number = identifier.sequence_number();
+    }
+    z.socket.ReceivePacket(
+        probe_packet,
+        PacketReceiveMetadata{.arrival_time = Timestamp::Millis(packet_index),
+                              .ecn = EcnMarking::kEct1});
+  }
+
+  ASSERT_THAT(sent_packets, SizeIs(3));
+  for (int packet_index = 0; packet_index < 3; ++packet_index) {
+    EXPECT_EQ(sent_packets[packet_index].probe_bitrate_bps, 1'000'000u);
+    EXPECT_EQ(sent_packets[packet_index].probe_cluster_id, 7);
+    EXPECT_EQ(sent_packets[packet_index].probe_cluster_min_probes, 3);
+    EXPECT_EQ(sent_packets[packet_index].probe_cluster_min_bytes, 900);
+    EXPECT_EQ(sent_packets[packet_index].probe_cluster_bytes_sent,
+              (packet_index + 1) * 300);
+  }
+
+  AdvanceTime(a, z, options.congestion_control_feedback_interval.ToTimeDelta());
+  ASSERT_HAS_VALUE_AND_ASSIGN(
+      SctpPacket feedback_packet,
+      SctpPacket::Parse(z.cb.ConsumeSentPacket(), options));
+  ASSERT_THAT(feedback_packet.descriptors(), SizeIs(1));
+  ASSERT_HAS_VALUE_AND_ASSIGN(
+      CcFeedbackChunk feedback,
+      CcFeedbackChunk::Parse(feedback_packet.descriptors()[0].data));
+  EXPECT_EQ(feedback.base_sequence_number(), *first_sequence_number);
+  ASSERT_THAT(feedback.packets(), SizeIs(3));
+  EXPECT_TRUE(std::ranges::all_of(feedback.packets(), [](const auto& packet) {
+    return packet.received && packet.ecn == EcnMarking::kEct1;
+  }));
+}
+
+TEST(DcSctpSocketTest, RouteChangeResetCancelsPendingProbe) {
+  DcSctpOptions options = {
+      .enable_congestion_control_feedback = true,
+      .congestion_control_mode = CongestionControlMode::kGoogCc};
+  SocketUnderTest a("A", options);
+  SocketUnderTest z("Z", options);
+  ConnectSockets(a, z);
+  a.socket.SendCongestionControlProbe(CongestionControlProbe{
+      .target_bitrate_bps = 1'000'000,
+      .cluster_id = 7,
+      .min_packet_count = 3,
+      .min_bytes = 900,
+      .min_packet_interval = TimeDelta::Millis(2),
+  });
+  EXPECT_FALSE(a.cb.ConsumeSentPacket().empty());
+
+  a.socket.ResetCongestionControlOnRouteChange();
+  AdvanceTime(a, z, TimeDelta::Millis(10));
+
+  EXPECT_TRUE(a.cb.ConsumeSentPacket().empty());
+  EXPECT_TRUE(a.socket.GetHandoverReadiness().IsReady());
+}
+
+TEST(DcSctpSocketTest, UsesOutstandingDataAsProbeWithoutRetransmissionState) {
+  DcSctpOptions options = {
+      .enable_congestion_control_feedback = true,
+      .congestion_control_mode = CongestionControlMode::kGoogCc};
+  SocketUnderTest a("A", options);
+  SocketUnderTest z("Z", options);
+  ConnectSockets(a, z);
+
+  a.socket.Send(
+      DcSctpMessage(StreamID(1), PPID(53), std::vector<uint8_t>(100, 0x42)),
+      kSendOptions);
+  ASSERT_HAS_VALUE_AND_ASSIGN(
+      SctpPacket original,
+      SctpPacket::Parse(a.cb.ConsumeSentPacket(), options));
+  ASSERT_HAS_VALUE_AND_ASSIGN(DataChunk original_data,
+                              DataChunk::Parse(original.descriptors()[1].data));
+
+  a.socket.SendCongestionControlProbe(CongestionControlProbe{
+      .target_bitrate_bps = 1'000'000,
+      .cluster_id = 8,
+      .min_packet_count = 1,
+      .min_bytes = 300,
+      .min_packet_interval = TimeDelta::Millis(2),
+  });
+  std::vector<uint8_t> probe_bytes = a.cb.ConsumeSentPacket();
+  ASSERT_EQ(probe_bytes.size(), 300u);
+  ASSERT_HAS_VALUE_AND_ASSIGN(SctpPacket probe,
+                              SctpPacket::Parse(probe_bytes, options));
+  ASSERT_THAT(probe.descriptors(), SizeIs(3));
+  EXPECT_EQ(probe.descriptors()[0].type, CcPacketIdentifierChunk::kType);
+  EXPECT_EQ(probe.descriptors()[1].type, DataChunk::kType);
+  EXPECT_EQ(probe.descriptors()[2].type, PaddingChunk::kType);
+  ASSERT_HAS_VALUE_AND_ASSIGN(DataChunk redundant_data,
+                              DataChunk::Parse(probe.descriptors()[1].data));
+  EXPECT_EQ(redundant_data.tsn(), original_data.tsn());
+  EXPECT_EQ(a.socket.GetMetrics()->rtx_packets_count, 0u);
+}
+
+TEST(DcSctpSocketTest, UsesQueuedDataBeforePaddingProbeTraffic) {
+  DcSctpOptions options = {
+      .enable_congestion_control_feedback = true,
+      .congestion_control_mode = CongestionControlMode::kGoogCc};
+  SocketUnderTest a("A", options);
+  SocketUnderTest z("Z", options);
+  ConnectSockets(a, z);
+  a.socket.SetCongestionControlPacingRate(80'000);
+
+  a.socket.Send(DcSctpMessage(StreamID(1), PPID(53),
+                              std::vector<uint8_t>(options.mtu * 2, 0x42)),
+                kSendOptions);
+  a.cb.ConsumeSentPacket();
+  a.socket.SendCongestionControlProbe(CongestionControlProbe{
+      .target_bitrate_bps = 1'000'000,
+      .cluster_id = 9,
+      .min_packet_count = 1,
+      .min_bytes = 800,
+      .min_packet_interval = TimeDelta::Millis(2),
+  });
+
+  AdvanceTime(a, z, TimeDelta::Millis(200));
+  ASSERT_HAS_VALUE_AND_ASSIGN(
+      SctpPacket probe, SctpPacket::Parse(a.cb.ConsumeSentPacket(), options));
+  EXPECT_EQ(probe.descriptors()[0].type, CcPacketIdentifierChunk::kType);
+  EXPECT_EQ(probe.descriptors()[1].type, DataChunk::kType);
 }
 
 TEST(DcSctpSocketTest, RxAndTxPacketMetricsIncrease) {

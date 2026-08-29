@@ -28,6 +28,10 @@ using FSN = webrtc::StrongAlias<class FSNTag, uint32_t>;
 // Transmission Sequence Number (TSN)
 using TSN = webrtc::StrongAlias<class TSNTag, uint32_t>;
 
+// Identifies each physical SCTP packet participating in congestion feedback.
+using CcPacketSequenceNumber =
+    webrtc::StrongAlias<class CcPacketSequenceNumberTag, uint32_t>;
+
 // Reconfiguration Request Sequence Number
 using ReconfigRequestSN =
     webrtc::StrongAlias<class ReconfigRequestSNTag, uint32_t>;

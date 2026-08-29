@@ -105,6 +105,12 @@ class OutstandingData {
   // it?
   std::vector<std::pair<TSN, Data>> GetChunksToBeRetransmitted(size_t max_size);
 
+  // Returns one active outstanding chunk for redundant probe transmission.
+  // This does not alter ACK, NACK, retransmission, lifetime, or RTT state.
+  std::optional<std::pair<TSN, Data>> GetChunkForProbe(
+      size_t max_size,
+      std::span<const TSN> excluded_tsns) const;
+
   // How many inflight bytes there are, as sent on the wire as packets.
   size_t unacked_packet_bytes() const { return unacked_packet_bytes_; }
 

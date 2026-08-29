@@ -63,6 +63,35 @@ struct SendOptions {
   LifecycleId lifecycle_id = LifecycleId::NotSet();
 };
 
+// Metadata captured by the lower-layer transport for an incoming SCTP packet.
+struct PacketReceiveMetadata {
+  webrtc::Timestamp arrival_time = webrtc::Timestamp::PlusInfinity();
+  EcnMarking ecn = EcnMarking::kNotEct;
+};
+
+// Metadata for a successfully sent physical SCTP packet participating in
+// congestion control.
+struct CongestionControlPacketSent {
+  uint32_t sequence_number;
+  webrtc::Timestamp send_time;
+  size_t packet_size;
+  uint64_t probe_bitrate_bps = 0;
+  int32_t probe_cluster_id = -1;
+  int32_t probe_cluster_min_probes = -1;
+  int32_t probe_cluster_min_bytes = -1;
+  int32_t probe_cluster_bytes_sent = 0;
+};
+
+// Describes a cluster of CCID-tagged padding packets used to probe available
+// network capacity.
+struct CongestionControlProbe {
+  uint64_t target_bitrate_bps;
+  int32_t cluster_id;
+  int32_t min_packet_count;
+  size_t min_bytes;
+  webrtc::TimeDelta min_packet_interval;
+};
+
 enum class ErrorKind {
   // Indicates that no error has occurred. This will never be the case when
   // `OnError` or `OnAborted` is called.
@@ -257,6 +286,10 @@ struct Metrics {
   // peers.
   bool uses_message_interleaving = false;
 
+  // Indicates if receiver-timestamp congestion-control feedback has been
+  // negotiated by both peers.
+  bool uses_congestion_control_feedback = false;
+
   // Indicates if draft-tuexen-tsvwg-sctp-zero-checksum-00 has been negotiated
   // by both peers.
   bool uses_zero_checksum = false;
@@ -371,6 +404,20 @@ class DcSctpSocketCallbacks {
   //
   // It is allowed to call into this library from within this callback.
   virtual void OnMessageReady() {}
+
+  // Called with receiver arrival-time and ECN feedback for physical SCTP
+  // packets sent by this endpoint.
+  //
+  // It is allowed to call into this library from within this callback.
+  virtual void OnCongestionControlFeedback(CongestionControlFeedback feedback) {
+  }
+
+  // Called after a CCID-tagged packet has been accepted by the lower-layer
+  // transport.
+  //
+  // It is allowed to call into this library from within this callback.
+  virtual void OnCongestionControlPacketSent(
+      CongestionControlPacketSent packet) {}
 
   // Triggered when an non-fatal error is reported by either this library or
   // from the other peer (by sending an ERROR command). These should be logged,
@@ -531,6 +578,13 @@ class DcSctpSocketInterface {
   // To be called when an incoming SCTP packet is to be processed.
   virtual void ReceivePacket(std::span<const uint8_t> data) = 0;
 
+  // As above, with lower-layer packet arrival metadata. Implementations that
+  // don't consume metadata retain the payload-only behavior.
+  virtual void ReceivePacket(std::span<const uint8_t> data,
+                             const PacketReceiveMetadata& /* metadata */) {
+    ReceivePacket(data);
+  }
+
   // Returns the number of received messages that can be retrieved by calling
   // calling `::GetNextMessage`.
   //
@@ -587,6 +641,21 @@ class DcSctpSocketInterface {
   // Update the options max_message_size.
   virtual void SetMaxMessageSize(size_t max_message_size) = 0;
 
+  // Sets the pacing rate for DATA packets participating in negotiated
+  // congestion-control feedback. A value of zero disables pacing.
+  virtual void SetCongestionControlPacingRate(uint64_t bits_per_second) = 0;
+
+  // Sets how many additional physical packet bytes GoogCC currently permits.
+  // The receiver-advertised window remains independently enforced.
+  virtual void SetCongestionControlSendAllowance(size_t bytes) = 0;
+
+  // Requests a cluster of tracked RFC 4820 padding packets.
+  virtual void SendCongestionControlProbe(CongestionControlProbe probe) = 0;
+
+  // Clears route-specific congestion-control state while preserving the SCTP
+  // association, outstanding TSNs, and queued messages.
+  virtual void ResetCongestionControlOnRouteChange() = 0;
+
   // Sets the priority of an outgoing stream. The initial value, when not set,
   // is `DcSctpOptions::default_stream_priority`.
   virtual void SetStreamPriority(StreamID stream_id,
@@ -636,6 +705,9 @@ class DcSctpSocketInterface {
   // Returns the number of bytes of data currently queued to be sent on a given
   // stream.
   virtual size_t buffered_amount(StreamID stream_id) const = 0;
+
+  // Returns the total number of bytes currently queued across all streams.
+  virtual size_t total_buffered_amount() const = 0;
 
   // Returns the number of buffered outgoing bytes that is considered "low" for
   // a given stream. See `SetBufferedAmountLowThreshold`.

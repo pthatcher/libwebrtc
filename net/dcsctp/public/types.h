@@ -13,11 +13,36 @@
 
 #include <cstdint>
 #include <limits>
+#include <vector>
 
 #include "api/units/time_delta.h"
 #include "rtc_base/strong_alias.h"
 
 namespace dcsctp {
+
+// ECN marking observed on a received physical SCTP packet.
+enum class EcnMarking : uint8_t {
+  kNotEct = 0,
+  kEct1 = 1,
+  kEct0 = 2,
+  kCe = 3,
+};
+
+// Receiver feedback for physical SCTP packets participating in congestion
+// control.
+struct CongestionControlFeedback {
+  struct PacketInfo {
+    bool received;
+    EcnMarking ecn;
+    uint16_t arrival_time_offset;
+
+    bool operator==(const PacketInfo&) const = default;
+  };
+
+  uint32_t base_sequence_number;
+  uint32_t report_timestamp;
+  std::vector<PacketInfo> packets;
+};
 
 // Stream Identifier
 using StreamID = webrtc::StrongAlias<class StreamIDTag, uint16_t>;

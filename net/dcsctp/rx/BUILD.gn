@@ -8,6 +8,20 @@
 
 import("../../../webrtc.gni")
 
+rtc_library("cc_feedback_tracker") {
+  deps = [
+    "../../../api/units:timestamp",
+    "../common:internal_types",
+    "../common:sequence_numbers",
+    "../packet:chunk",
+    "../public:types",
+  ]
+  sources = [
+    "cc_feedback_tracker.cc",
+    "cc_feedback_tracker.h",
+  ]
+}
+
 rtc_library("data_tracker") {
   deps = [
     "../../../rtc_base:checks",
@@ -106,6 +120,7 @@ if (rtc_include_tests) {
     testonly = true
 
     deps = [
+      ":cc_feedback_tracker",
       ":data_tracker",
       ":interleaved_reassembly_streams",
       ":reassembly_queue",
@@ -126,6 +141,7 @@ if (rtc_include_tests) {
       "../timer",
     ]
     sources = [
+      "cc_feedback_tracker_test.cc",
       "data_tracker_test.cc",
       "interleaved_reassembly_streams_test.cc",
       "reassembly_queue_test.cc",

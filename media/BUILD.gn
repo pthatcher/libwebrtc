@@ -559,8 +559,12 @@ rtc_source_set("rtc_data_sctp_transport_internal") {
 if (rtc_build_dcsctp) {
   rtc_library("rtc_data_dcsctp_transport") {
     sources = [
+      "sctp/dcsctp_congestion_controller.cc",
+      "sctp/dcsctp_congestion_controller.h",
       "sctp/dcsctp_transport.cc",
       "sctp/dcsctp_transport.h",
+      "sctp/dcsctp_transport_feedback_adapter.cc",
+      "sctp/dcsctp_transport_feedback_adapter.h",
     ]
     deps = [
       ":media_channel",
@@ -576,6 +580,9 @@ if (rtc_build_dcsctp) {
       "../api/task_queue",
       "../api/task_queue:pending_task_safety_flag",
       "../api/transport:datagram_transport_interface",
+      "../api/transport:goog_cc",
+      "../api/transport:network_control",
+      "../modules/rtp_rtcp:ntp_time_util",
       "../net/dcsctp/public:factory",
       "../net/dcsctp/public:socket",
       "../net/dcsctp/public:types",
@@ -591,11 +598,13 @@ if (rtc_build_dcsctp) {
       "../rtc_base:logging",
       "../rtc_base:macromagic",
       "../rtc_base:random",
+      "../rtc_base:rtc_numerics",
       "../rtc_base:socket",
       "../rtc_base:stringutils",
       "../rtc_base:threading",
       "../rtc_base/containers:flat_map",
       "../rtc_base/network:received_packet",
+      "../rtc_base/task_utils:repeating_task",
       "../system_wrappers",
       "//third_party/abseil-cpp/absl/strings",
     ]
@@ -959,13 +968,29 @@ if (rtc_include_tests) {
       }
 
       if (rtc_build_dcsctp) {
-        sources += [ "sctp/dcsctp_transport_unittest.cc" ]
+        sources += [
+          "sctp/dcsctp_congestion_control_network_unittest.cc",
+          "sctp/dcsctp_congestion_controller_unittest.cc",
+          "sctp/dcsctp_transport_feedback_adapter_unittest.cc",
+          "sctp/dcsctp_transport_unittest.cc",
+        ]
         deps += [
           ":rtc_data_dcsctp_transport",
+          "../api:create_network_emulation_manager",
+          "../api:network_emulation_manager_api",
+          "../api:simulated_network_api",
+          "../api/test/network_emulation",
           "../net/dcsctp/public:factory",
           "../net/dcsctp/public:mocks",
           "../net/dcsctp/public:socket",
+          "../net/dcsctp/socket:dcsctp_socket",
+          "../net/dcsctp/timer:task_queue_timeout",
+          "../rtc_base:random",
+          "../rtc_base:socket_address",
+          "../rtc_base/task_utils:repeating_task",
+          "../test:create_test_field_trials",
           "../test:run_loop",
+          "../test/network:simulated_network",
         ]
       }
     }
